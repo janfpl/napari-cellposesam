@@ -14,9 +14,15 @@ contributions:
     - id: napari-cellposesam.read_session
       title: Open a Cell groups session
       python_name: napari_cellposesam._session:get_reader
+    - id: napari-cellposesam.read_luxendo
+      title: Open Luxendo .lux.h5 volumes
+      python_name: napari_cellposesam._luxendo:get_reader
   readers:
     - command: napari-cellposesam.read_session
       filename_patterns: ["*.json"]
+      accepts_directories: true
+    - command: napari-cellposesam.read_luxendo
+      filename_patterns: ["*.h5"]
       accepts_directories: true
   widgets:
     - command: napari-cellposesam.widget_wrapper

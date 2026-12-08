@@ -394,6 +394,30 @@ def test_anisotropy_from_scale(qtbot, viewer_widget, recording_model,
     np.testing.assert_allclose(cellprob.data.shape * cellprob.scale, masks.data.shape * masks.scale)
 
 
+def test_segment_luxendo_volume(qtbot, viewer_widget, recording_model, tmp_path, monkeypatch):
+    """a multiscale .lux.h5 layer, opened from the dock's button, segments at full resolution
+    in 3D with the Z axis and anisotropy from the file's metadata"""
+    from qtpy.QtWidgets import QFileDialog, QPushButton
+
+    from tests.test_luxendo import SHAPE, VOXEL_XY, VOXEL_Z, _write
+
+    viewer, widget = viewer_widget
+    model = recording_model('cpsam')
+    _write(tmp_path / 'ch0.lux.h5', 'Green-488')
+    monkeypatch.setattr(QFileDialog, 'getOpenFileNames', lambda *_, **__: ([str(tmp_path / 'ch0.lux.h5')], ''))
+    widget._luxendo_row.findChildren(QPushButton)[0].click()  # open .lux.h5 file(s)
+    [layer] = viewer.layers
+    assert layer.multiscale
+    widget.reset_choices()
+    masks = _segment(qtbot, viewer, widget, 'cpsam', layer)
+
+    [kwargs] = model.calls
+    assert kwargs['do_3D'] and kwargs['z_axis'] == 0
+    assert kwargs['anisotropy'] == pytest.approx(VOXEL_Z / VOXEL_XY)
+    assert masks.data.shape == SHAPE
+    np.testing.assert_allclose(masks.scale, layer.scale)
+
+
 def test_no_recompute_after_stitching(qtbot, viewer_widget, recording_model):
     """masks are not recomputed from stitched flows, even after a run that allowed it"""
     viewer, widget = viewer_widget

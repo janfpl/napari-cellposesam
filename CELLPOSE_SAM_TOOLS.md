@@ -11,7 +11,8 @@ This package holds changes to the napari-cellposesam plugin (an Apple-GPU fix, a
 | `napari_cellposesam/_progress.py` | New module: tile counting and the progress bar | New file, same folder |
 | `napari_cellposesam/_scroll_dock.py` | New module: the widget napari docks, a scroll area holding the cellpose widget and the Cell groups section | New file, same folder |
 | `napari_cellposesam/_cell_groups.py`, `_session.py`, `classify_cells.py` | New modules: the Cell groups section, session save/open, and the classifier (same file as `scripts/classify_cells.py`) | New files, same folder |
-| `napari_cellposesam/napari.yaml`, `pyproject.toml` | Manifest (dock entry point, session reader) and package dependencies | Replace the same files |
+| `napari_cellposesam/_luxendo.py` | New module: the Luxendo `.lux.h5` reader and the widget's open buttons (change 6) | New file, same folder |
+| `napari_cellposesam/napari.yaml`, `pyproject.toml` | Manifest (dock entry point, session and Luxendo readers) and package dependencies | Replace the same files |
 | `scripts/cellpose_pipeline.py` | Command-line pipeline: crops, training, evaluation, batch segmentation, quantification | `scripts/` |
 | `scripts/napari_cellpose_progress_patch.py` | Applies both plugin changes to a plugin installed from PyPI (no fork needed) | `scripts/` |
 | `scripts/classify_cells.py` | Sorts segmented cells into cell types with a random-forest classifier trained on example cells marked in napari or on groups drawn in the clusters plotter; reports which features separate the groups; clusters cells without examples | `scripts/` |
@@ -108,6 +109,17 @@ python napari_cellpose_progress_patch.py --target path/to/napari_cellposesam   #
 ```
 
 It matches exact lines of code, changes nothing if the plugin no longer matches, and is safe to run twice. Upgrading the plugin from PyPI overwrites the patch, so run it again after an upgrade. It works on napari-cellposesam 0.3.2 and on upstream `main` at `12743aa`.
+
+### 6. Luxendo `.lux.h5` import (new `_luxendo.py`, `_dock_widget.py`, `_scroll_dock.py`, `_session.py`)
+
+Reads Luxendo light-sheet volumes, ported from the Luxendo support in [shifter](https://github.com/janfpl/shifter) (`shifter/h5_utils.py`, `shifter/data_loader.py`). Each channel is a flat HDF5 file: `Data` holds the full-resolution (Z, Y, X) volume, `Data_W_H_D` holds the optional pyramid levels, and the JSON `metadata` dataset holds `processingInformation.voxel_size_um` (width = X, height = Y, depth = Z) and `channel_description`.
+
+- **Reader.** `_luxendo.get_reader` is registered for `*.h5` files and folders. It accepts any `.h5` file with a top-level `Data` dataset. In a folder it skips `main*` headers and `*_bdv.h5` sidecars. Each file opens lazily as a dask array over an h5py handle that stays open for the session. The layer is multiscale when the file has pyramid levels, scaled in µm, with axes labelled `z, y, x`. Its name is the file name plus the channel description. Several channels open in additive colours.
+- **Open buttons.** *open .lux.h5 file(s)…* and *open .lux.h5 folder…* sit at the top of the widget. napari's builtin reader also claims `.h5` files and folders, so the buttons skip napari's choose-reader step. They also record each channel's own file as its layer source.
+- **Segmenting.** The widget now segments level 0 of a multiscale layer. Lazy data is read into memory in the worker thread, not the GUI thread, for both segmentation and diameter estimation. The Z axis comes from the axis labels, and 3D anisotropy comes from the scale, as for any other layer.
+- **Sessions.** A folder read gives several layers of the same shape, so reopening a session now picks the layer whose name matches. Without this every channel would reopen as the first channel.
+
+New dependencies: h5py and dask (dask already comes with napari).
 
 ## Put the changes into your fork
 

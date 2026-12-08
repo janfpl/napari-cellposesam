@@ -20,6 +20,9 @@ class CellposeDock(QScrollArea):
         self.setFrameShape(QFrame.NoFrame)
         self.setWidget(mgui.native)
         from ._cell_groups import add_cell_groups_section
+        from ._luxendo import add_open_buttons
+
+        add_open_buttons(mgui, viewer)
 
         add_cell_groups_section(mgui, viewer)
         self._heights_locked = False

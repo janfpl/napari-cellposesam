@@ -55,6 +55,14 @@ def _dinov3_status(pretrained_model):
     return 'missing' if importlib.util.find_spec('dinov3') is None else 'stale'
 
 
+def _layer_data(layer):
+    """the full-resolution data of an image layer: level 0 of a multiscale layer
+
+    May be lazy (dask, h5py-backed): run it through np.asarray in a worker thread.
+    """
+    return layer.data[0] if getattr(layer, 'multiscale', False) else layer.data
+
+
 def _anisotropy(scale, z_axis, channel_axis=None):
     """cellpose's anisotropy for a layer's scale: the Z spacing over the YX spacing, None if equal
 
@@ -169,6 +177,8 @@ def widget_wrapper():
         except Exception as e:
             return _backends.load_error(major, e)  # a message for the GUI thread to show
         models = cp.models
+        # lazy layers (dask, e.g. Luxendo .lux.h5) are read here, off the GUI thread
+        image = np.asarray(image)
 
         if major == 4:
             pretrained_model = custom_model if model_type == 'custom' else model_type
@@ -245,6 +255,7 @@ def widget_wrapper():
             cp = _backends.load(3)
         except Exception as e:
             return _backends.load_error(3, e)
+        image = np.asarray(image)
         model_type0 = model_type if model_type in _backends.V3_SIZE_MODELS else "cyto3"
         CP = cp.models.Cellpose(model_type=model_type0, gpu=True)
         diam = CP.sz.eval(image, channels=channels, channel_axis=channel_axis)[0]
@@ -570,7 +581,7 @@ def widget_wrapper():
             show_error(str(e))
             return
 
-        image = image_layer.data
+        image = _layer_data(image_layer)
         # a 3D stack with a channel axis is one 2D image with channels
         is_stack = image_layer.ndim > 2 and not (
             image_layer.ndim == 3 and not image_layer.rgb and _channel_axis is not None)
@@ -816,7 +827,7 @@ def widget_wrapper():
             show_error(str(e))
             return
         channels = [widget.main_channel.value, widget.optional_nuclear_channel.value]
-        image = layer.data
+        image = _layer_data(layer)
         if z is not None:
             # cellpose estimates the size of cells in 2D, so in the plane on show
             plane = int(np.clip(np.round(layer.world_to_data(widget.viewer.value.dims.point)[z]),
