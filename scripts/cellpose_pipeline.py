@@ -879,14 +879,21 @@ class BlockProgress:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
+    @staticmethod
+    def _quiet(record) -> bool:
+        # the scheduler logs every poll ("Run out-of-band function '_block_states'")
+        return "_block_states" not in record.getMessage()
+
     def __enter__(self):
         self.t0 = time.time()
+        logging.getLogger("distributed.scheduler").addFilter(self._quiet)
         self._thread.start()
         return self
 
     def __exit__(self, *exc):
         self._stop.set()
         self._thread.join(timeout=10)
+        logging.getLogger("distributed.scheduler").removeFilter(self._quiet)
         return False
 
     def line(self, done: int, running: int, failed: int, elapsed: float) -> str:
