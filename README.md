@@ -30,6 +30,7 @@ This fork ([janfpl/napari-cellposesam](https://github.com/janfpl/napari-cellpose
   - Keep adding training data image by image, and classify whole folders.
   - Save and reopen whole napari sessions.
 - **Luxendo `.lux.h5` import:** open Luxendo light-sheet volumes (one HDF5 file per channel) lazily, as multiscale layers when the files carry resolution pyramids, scaled in µm from their metadata, and segment them at full resolution. See [Opening Luxendo `.lux.h5` volumes](#opening-luxendo-luxh5-volumes).
+- **Segment an ROI:** test settings on a rectangle and a range of planes of a large stack, without cropping it first. Only that region is read and segmented, and the results line up with the full image. See [Segmenting an ROI](#segmenting-an-roi).
 - **Scripts** in [`scripts/`](scripts) for whole datasets on the command line:
   - `cellpose_pipeline.py`: training, evaluation, tiled 2D and 3D segmentation, zarr conversion and quantification;
   - `classify_cells.py`: the same classifier as the Cell groups section.
@@ -188,9 +189,20 @@ Luxendo acquisitions store one channel per flat HDF5 file: the full-resolution v
 - Each file becomes one image layer, named after the file and its channel description. Several channels open in additive colours.
 - Data is read lazily from disk. When the file has pyramid levels the layer is multiscale, so large volumes browse smoothly.
 - The layer is scaled in µm from `voxel_size_um` and its axes are labelled `z, y, x`. The widget picks the Z axis from the labels, and 3D segmentation takes its anisotropy (Z spacing over XY spacing) from the scale.
-- Segmentation always runs on the full-resolution `Data`, which is read into memory when you press *run segmentation*. Crop very large volumes first, or use the scripts in [`scripts/`](scripts) for tiled segmentation.
+- Segmentation always runs on the full-resolution `Data`, which is read into memory when you press *run segmentation*. For very large volumes, segment an ROI (below) to test settings, then use `segment-distributed` in [`scripts/`](scripts) for the whole volume.
 - In a folder, `main*` header files and Imaris / BigDataViewer sidecars (`*.ims`, `*_bdv.h5`, `*_bdv.xml`) are skipped. Any `.h5` file with a top-level `Data` dataset is accepted.
 - Saved sessions reopen each channel from its `.lux.h5` file.
+
+### Segmenting an ROI
+
+3D segmentation of a whole light-sheet stack can need hundreds of GB of memory: cellpose upsamples Z by the anisotropy and keeps several float32 copies of the volume. To try settings on part of it:
+
+1. Tick **segment only inside an ROI** at the bottom of the widget.
+2. Click **draw ROI rectangle**, then drag a rectangle over the region on the image. The rectangle is a shapes layer named `ROI`; with several rectangles, the selected ones (or else the last one drawn) set the ROI.
+3. Set **first plane** and **last plane**, or move to a plane and click **first plane = current plane** / **last plane = current plane**. Both planes are included.
+4. Click **run segmentation**.
+
+Only the ROI is read from disk, so this works on lazily loaded `.lux.h5` and zarr layers. The results (`<image>_roi_cp_masks_000` and the rest) are placed over the ROI in the full image, and a hidden `<image>_roi` layer holds the ROI's image so the Cell groups section can measure the cells.
 
 Detailed usage is described in the [documentation](https://napari-cellposesam.readthedocs.io/).
 

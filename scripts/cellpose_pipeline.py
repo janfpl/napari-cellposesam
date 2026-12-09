@@ -838,6 +838,86 @@ def cmd_to_zarr(a):
 # --------------------------------------------------------------------------------------
 # segment-distributed
 # --------------------------------------------------------------------------------------
+def _release_cellpose_log(image, crop=None):
+    """A preprocessing step, run in the worker just before each block's cellpose.io.logger_setup.
+
+    logger_setup drops the previous block's log handlers without closing them, then deletes
+    ~/.cellpose/run.log; on Windows a file still open cannot be deleted, so every block after
+    the first failed with "PermissionError: [WinError 32] ... being used by another process".
+    """
+    cp_log = logging.getLogger("cellpose")
+    for handler in list(cp_log.handlers):
+        handler.close()
+        cp_log.removeHandler(handler)
+    return image
+
+
+def _block_states(dask_scheduler):
+    """Run on the dask scheduler: how many process_block tasks are in each state."""
+    counts = {}
+    for ts in dask_scheduler.tasks.values():
+        if str(ts.key).startswith("process_block"):
+            counts[ts.state] = counts.get(ts.state, 0) + 1
+    return counts
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(seconds)
+    h, m = seconds // 3600, seconds % 3600 // 60
+    return f"{h} h {m:02d} min" if h else f"{m} min {seconds % 60:02d} s"
+
+
+class BlockProgress:
+    """Logs how many blocks segment-distributed has finished, with time left, while it runs.
+
+    One line whenever a block finishes, and at least every `heartbeat` seconds, so it reads
+    well between the workers' own output: progress bars redrawn in place would be torn by it.
+    """
+
+    def __init__(self, client, n_blocks: int, poll: float = 5.0, heartbeat: float = 300.0):
+        self.client, self.n_blocks, self.poll, self.heartbeat = client, n_blocks, poll, heartbeat
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self):
+        self.t0 = time.time()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=10)
+        return False
+
+    def line(self, done: int, running: int, failed: int, elapsed: float) -> str:
+        width = 30
+        filled = int(width * done / self.n_blocks) if self.n_blocks else width
+        text = (f"[{'#' * filled}{'.' * (width - filled)}] {done}/{self.n_blocks} blocks "
+                f"({100 * done / max(self.n_blocks, 1):.1f}%), {running} running, {_duration(elapsed)} elapsed")
+        if 0 < done < self.n_blocks:
+            text += f", ~{_duration(elapsed / done * (self.n_blocks - done))} left"
+        if failed:
+            text += f", {failed} FAILED"
+        return text
+
+    def _run(self):
+        last_done, last_print = -1, 0.0
+        while not self._stop.wait(self.poll):
+            try:
+                states = self.client.run_on_scheduler(_block_states)
+            except Exception:  # the cluster is closing
+                return
+            done, failed = states.get("memory", 0), states.get("erred", 0)
+            running = states.get("processing", 0)
+            now = time.time()
+            if done != last_done or now - last_print >= self.heartbeat:
+                log.info("progress %s", self.line(done, running, failed, now - self.t0))
+                last_done, last_print = done, now
+            if done >= self.n_blocks:
+                log.info("all blocks segmented; merging cells across block edges and writing the labels")
+                return
+
+
 def cmd_segment_distributed(a):
     require(a, "model", "out")
     import zarr
@@ -884,7 +964,8 @@ def cmd_segment_distributed(a):
         log.info("test block at %s (overlap %d)", crop, overlap)
         segments, boxes, box_ids = process_block(
             block_index=(0, 0, 0), crop=crop, input_zarr=arr, model_kwargs=model_kwargs,
-            eval_kwargs=eval_kwargs, blocksize=blocksize, overlap=overlap, output_zarr=None, test_mode=True)
+            eval_kwargs=eval_kwargs, blocksize=blocksize, overlap=overlap, output_zarr=None, test_mode=True,
+            preprocessing_steps=[(_release_cellpose_log, {})])
         tifffile.imwrite(meta_dir / "test_block_image.tif", np.asarray(arr[crop]))
         save_labels_tif(meta_dir / "test_block_masks.tif", segments)
         log.info("test block: %d objects -> %s", int(np.asarray(segments).max()), meta_dir)
@@ -913,10 +994,17 @@ def cmd_segment_distributed(a):
         # cellpose makes its temporary folder inside this one, which must already exist
         Path(a.temp_dir).mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    segments, boxes = distributed_eval(
-        input_zarr=arr, blocksize=blocksize, write_path=str(out), mask=mask,
-        model_kwargs=model_kwargs, eval_kwargs=eval_kwargs, cluster_kwargs=cluster_kwargs,
-        temporary_directory=a.temp_dir)
+    run_kwargs = dict(input_zarr=arr, blocksize=blocksize, write_path=str(out), mask=mask,
+                      model_kwargs=model_kwargs, eval_kwargs=eval_kwargs, temporary_directory=a.temp_dir,
+                      preprocessing_steps=[(_release_cellpose_log, {})])
+    if a.cluster_kwargs:  # e.g. an LSF cluster, which cellpose builds itself
+        segments, boxes = distributed_eval(cluster_kwargs=cluster_kwargs, **run_kwargs)
+    else:
+        from cellpose.contrib.distributed_segmentation import myLocalCluster
+
+        # built here, not by cellpose, so the progress can ask its scheduler how far it is
+        with myLocalCluster(**cluster_kwargs) as cluster, BlockProgress(cluster.client, n_blocks):
+            segments, boxes = distributed_eval(cluster=cluster, **run_kwargs)
     rows = [{"order": i, "z0": b[0].start, "z1": b[0].stop, "y0": b[1].start, "y1": b[1].stop,
              "x0": b[2].start, "x1": b[2].stop} for i, b in enumerate(boxes)]
     write_csv(meta_dir / "bounding_boxes.csv", rows)

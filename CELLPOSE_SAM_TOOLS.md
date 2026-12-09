@@ -87,6 +87,8 @@ Safeguards and fixes built into the script:
 - **Progress for `segment`:** the same tile bar, seconds per tile and time remaining as the widget, plus a timer for the mask step. Add `--no-progress` when logging to a file.
 - **Memory check before each 2D image:** it prints the tile count and an estimate of the memory needed, and warns if that exceeds about 60% of RAM. Cellpose keeps every tile of a 2D image in memory at once, so a whole slide-scanner image (for example 40,000 × 60,000 px) needs well over 100 GB.
 - **zarr 3 guard:** cellpose 4.2.1's distributed module uses the zarr 2 API, so the script stops with `pip install "zarr<3"` instead of a TypeError.
+- **`segment-distributed` progress:** a line for every finished block, with blocks done, blocks running, time elapsed and time left (and at least every 5 minutes). The workers' own output scrolls past in between, so the lines are logged instead of drawn as a bar. The dask dashboard link printed at the start shows the same in a browser.
+- **`segment-distributed` fixes for cellpose 4.2.1:** the diameter goes to cellpose as a whole number, since the block offsets are 2 × diameter and a decimal one failed every block with `slice indices must be integers`. Cellpose's log handlers are closed before each block, since on Windows every block after the first otherwise failed with `PermissionError: [WinError 32]` on `~/.cellpose/run.log`. `--temp-dir` is created if it does not exist.
 - **Single-block guard:** cellpose's block-merging step crashes when only one block needs processing, so the script asks you to use `segment` or a smaller `--blocksize`.
 - **Records:** every step writes its parameters and software versions (cellpose, torch, Python, GPU) as JSON next to its output.
 
