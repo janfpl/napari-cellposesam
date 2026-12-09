@@ -859,7 +859,13 @@ def cmd_segment_distributed(a):
     validate_model(a.model)
     use_gpu = (not a.cpu) and gpu_available()
     model_kwargs = {"gpu": use_gpu, "pretrained_model": a.model, "use_bfloat16": use_bf16(use_gpu)}
-    eval_kwargs = {"diameter": a.diameter, "do_3D": True, "z_axis": 0, "anisotropy": a.anisotropy,
+    # cellpose's distributed module slices the zarr with offsets of 2 x diameter, which must be
+    # whole numbers: a float diameter (30.0 from the command line) fails every block with
+    # "slice indices must be integers"
+    diameter = int(round(a.diameter))
+    if diameter != a.diameter:
+        log.info("rounding --diameter %g to %d for blockwise segmentation", a.diameter, diameter)
+    eval_kwargs = {"diameter": diameter, "do_3D": True, "z_axis": 0, "anisotropy": a.anisotropy,
                    "min_size": a.min_size, "cellprob_threshold": a.cellprob_threshold,
                    "flow3D_smooth": flow_smooth_arg(a.flow3d_smooth), "normalize": normalize_arg(a),
                    "batch_size": a.batch_size}
@@ -871,7 +877,7 @@ def cmd_segment_distributed(a):
     if a.test_block:
         import tifffile
 
-        overlap = int(a.diameter * 2)
+        overlap = diameter * 2
         starts = [max(0, s // 2 - b // 2) for s, b in zip(arr.shape, blocksize)]
         crop = tuple(slice(max(0, s - overlap), min(n, s + b + overlap))
                      for s, b, n in zip(starts, blocksize, arr.shape))
@@ -889,7 +895,7 @@ def cmd_segment_distributed(a):
         mask = np.asarray(open_array(Path(a.mask))) > 0
     from cellpose.contrib.distributed_segmentation import get_block_crops
 
-    n_blocks = len(get_block_crops(arr.shape, blocksize, int(a.diameter * 2), mask)[0])
+    n_blocks = len(get_block_crops(arr.shape, blocksize, diameter * 2, mask)[0])
     if n_blocks < 2:
         # cellpose 4.2's block-merging step fails when there is nothing to merge
         raise SystemExit(f"only {n_blocks} block to process with --blocksize {a.blocksize}"
@@ -903,6 +909,9 @@ def cmd_segment_distributed(a):
     write_json(meta_dir / "distributed_params.json", {
         **params(a), "model_kwargs": model_kwargs, "eval_kwargs": eval_kwargs,
         "cluster_kwargs": cluster_kwargs, "input_shape": arr.shape, "env": environment_info()})
+    if a.temp_dir:
+        # cellpose makes its temporary folder inside this one, which must already exist
+        Path(a.temp_dir).mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     segments, boxes = distributed_eval(
         input_zarr=arr, blocksize=blocksize, write_path=str(out), mask=mask,
