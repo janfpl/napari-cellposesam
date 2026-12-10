@@ -77,6 +77,7 @@ A command-line pipeline for whole datasets. Run `python cellpose_pipeline.py <co
 | `evaluate` | Average precision at several IoU thresholds, plus precision and recall, for models (or a second annotator's labels) on held-out data |
 | `segment` | Batch-segment a file or folder: resumable, logs every file, writes `<name>_masks.tif` and `run_params.json` |
 | `to-zarr` | Convert TIFF or HDF5 (including BigDataViewer-style `.h5`) to chunked zarr, in chunks so the volume never has to fit in memory |
+| `make-mask` | Tissue mask from a low-resolution copy of a volume (a `.lux.h5` pyramid level, or every Nth voxel), with a QC image and how many blocks it skips, for `segment-distributed --mask` |
 | `segment-distributed` | Blockwise segmentation of larger-than-memory 3D volumes, using cellpose's distributed module |
 | `quantify` | Per-object size, centroid, bounding box and intensity in physical units, block by block, plus a per-image summary |
 
@@ -87,6 +88,7 @@ Safeguards and fixes built into the script:
 - **Progress for `segment`:** the same tile bar, seconds per tile and time remaining as the widget, plus a timer for the mask step. Add `--no-progress` when logging to a file.
 - **Memory check before each 2D image:** it prints the tile count and an estimate of the memory needed, and warns if that exceeds about 60% of RAM. Cellpose keeps every tile of a 2D image in memory at once, so a whole slide-scanner image (for example 40,000 × 60,000 px) needs well over 100 GB.
 - **zarr 3 guard:** cellpose 4.2.1's distributed module uses the zarr 2 API, so the script stops with `pip install "zarr<3"` instead of a TypeError.
+- **Tissue mask (`make-mask`):** smooths a low-resolution copy, thresholds it (Otsu on log intensity by default; `triangle`, `li` or a number), closes gaps, drops specks, fills holes and grows it by a margin (`--dilate`). It writes the mask TIFF, a `_qc.png` of three maximum projections with the mask outlined, and reports how many blocks it skips at several block sizes, counted exactly as cellpose does. `segment-distributed --mask mask.tif` then skips every block whose own region (without its overlap) has no tissue. A block with any tissue is still segmented whole.
 - **`segment-distributed` progress:** a line for every finished block, with blocks done, blocks running, time elapsed and time left (and at least every 5 minutes). The workers' own output scrolls past in between, so the lines are logged instead of drawn as a bar. The dask dashboard link printed at the start shows the same in a browser.
 - **`segment-distributed` fixes for cellpose 4.2.1:** the diameter goes to cellpose as a whole number, since the block offsets are 2 × diameter and a decimal one failed every block with `slice indices must be integers`. Cellpose's log handlers are closed before each block, since on Windows every block after the first otherwise failed with `PermissionError: [WinError 32]` on `~/.cellpose/run.log`. `--temp-dir` is created if it does not exist.
 - **Single-block guard:** cellpose's block-merging step crashes when only one block needs processing, so the script asks you to use `segment` or a smaller `--blocksize`.

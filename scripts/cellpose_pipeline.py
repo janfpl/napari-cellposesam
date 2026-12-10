@@ -12,6 +12,7 @@ Subcommands (run `python cellpose_pipeline.py <cmd> -h` for all options):
   evaluate             Score one or more models against held-out annotations (AP, precision, recall)
   segment              Batch-segment a folder of 2D images or 3D stacks (resumable)
   to-zarr              Convert a TIFF or HDF5 volume to a chunked zarr array (for segment-distributed)
+  make-mask            Tissue mask from a low-resolution copy of a volume, so segment-distributed skips background
   segment-distributed  Blockwise segmentation of larger-than-memory zarr volumes
   quantify             Per-object measurements in physical units (works on TIFF masks or label zarrs)
 
@@ -836,6 +837,172 @@ def cmd_to_zarr(a):
 
 
 # --------------------------------------------------------------------------------------
+# make-mask
+# --------------------------------------------------------------------------------------
+def _h5_pyramid_level(h5, max_dim: int):
+    """The name of the smallest Data / Data_X_Y_Z dataset whose largest side is still >= max_dim."""
+    import re
+
+    levels = [n for n in h5 if re.fullmatch(r"Data(_\d+_\d+_\d+)?", n) and h5[n].ndim == 3]
+    if not levels:
+        return None
+    big_enough = [n for n in levels if max(h5[n].shape) >= max_dim]
+    pool = big_enough or levels
+    return min(pool, key=lambda n: (np.prod(h5[n].shape) if big_enough else -np.prod(h5[n].shape)))
+
+
+def _strided_read(arr, step: int) -> np.ndarray:
+    """Every `step`-th voxel of a 3D array, read a slab of planes at a time."""
+    if step <= 1:
+        return np.asarray(arr[:])
+    zs = range(0, arr.shape[0], step)
+    out = np.empty((len(zs), *(-(-n // step) for n in arr.shape[1:])), dtype=arr.dtype)
+    for i, z in enumerate(zs):
+        out[i] = np.asarray(arr[z, ::step, ::step])
+    return out
+
+
+def block_count(shape, blocksize, mask=None):
+    """The blocks segment-distributed processes for this volume and mask: (kept, total).
+
+    The same arithmetic as cellpose.contrib.distributed_segmentation.get_block_crops, which
+    checks each block's own region (without overlap) of the mask, scaled to the mask's grid.
+    """
+    shape, blocksize = np.array(shape), np.array(blocksize)
+    nblocks = np.ceil(shape / blocksize).astype(int)
+    total = int(np.prod(nblocks))
+    if mask is None:
+        return total, total
+    mask_blocksize = np.round(np.array(mask.shape) / shape * blocksize).astype(int)
+    kept = 0
+    for index in np.ndindex(*nblocks):
+        start = mask_blocksize * index
+        stop = np.minimum(mask.shape, start + mask_blocksize)
+        if np.any(mask[tuple(slice(a, b) for a, b in zip(start, stop))]):
+            kept += 1
+    return kept, total
+
+
+def tissue_mask(image: np.ndarray, sigma: float = 2.0, threshold="otsu", dilate: int = 2,
+                min_size: int = 100):
+    """Foreground of a low-resolution volume: smoothed, thresholded, cleaned up and grown.
+
+    Returns (mask, threshold value). `threshold` is otsu, triangle, li or a number in the
+    image's intensity units. The automatic ones work on log intensities, where tissue and
+    camera background separate better than in raw counts.
+    """
+    from scipy import ndimage as ndi
+    from skimage import filters, morphology
+
+    img = ndi.gaussian_filter(np.asarray(image, dtype=np.float32), sigma) if sigma > 0 else image.astype(np.float32)
+    if isinstance(threshold, str) and threshold in ("otsu", "triangle", "li"):
+        logimg = np.log1p(np.clip(img, 0, None))
+        fn = {"otsu": filters.threshold_otsu, "triangle": filters.threshold_triangle, "li": filters.threshold_li}
+        value = float(np.expm1(fn[threshold](logimg)))
+    else:
+        value = float(threshold)
+    mask = img > value
+    mask = ndi.binary_closing(mask, structure=ndi.generate_binary_structure(3, 1), iterations=2)
+    mask = morphology.remove_small_objects(mask, max_size=min_size) if "max_size" in inspect.signature(
+        morphology.remove_small_objects).parameters else morphology.remove_small_objects(mask, min_size=min_size)
+    # holes inside the tissue (ventricles, unstained nuclei) are still tissue, plane by plane and in 3D
+    mask = np.stack([ndi.binary_fill_holes(p) for p in mask])
+    mask = ndi.binary_fill_holes(mask)
+    if dilate > 0:  # a margin, so cells at the tissue edge stay inside the mask
+        mask = ndi.binary_dilation(mask, structure=ndi.generate_binary_structure(3, 1), iterations=dilate)
+    return mask, value
+
+
+def save_mask_qc(path: Path, image: np.ndarray, mask: np.ndarray, title: str = "") -> None:
+    """Maximum projections along Z, Y and X with the mask outlined, for checking the mask by eye."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5.5))
+    lo, hi = np.percentile(image, [1, 99.8])
+    for ax, axis, name in zip(axes, (0, 1, 2), ("Z projection (YX)", "Y projection (ZX)", "X projection (ZY)")):
+        ax.imshow(image.max(axis=axis), cmap="gray", vmin=lo, vmax=hi, aspect="auto", interpolation="nearest")
+        ax.contour(mask.max(axis=axis), levels=[0.5], colors="red", linewidths=1)
+        ax.set_title(name)
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def cmd_make_mask(a):
+    require(a, "input", "out")
+    src = Path(a.input)
+    full_shape = None
+    if src.suffix.lower() in (".h5", ".hdf5"):
+        try:
+            import hdf5plugin  # noqa: F401  (registers compression filters if installed)
+        except ImportError:
+            pass
+        import h5py
+
+        with h5py.File(src, "r") as h5:
+            name = a.h5_dataset or _h5_pyramid_level(h5, a.max_size)
+            if name is None:
+                raise SystemExit(f"no Data / Data_X_Y_Z dataset in {src}; pass --h5-dataset")
+            if "Data" in h5:
+                full_shape = tuple(h5["Data"].shape)
+            arr = h5[name]
+            step = max(1, int(np.ceil(max(arr.shape) / a.max_size)))
+            log.info("reading %s %s every %d voxel(s) of %s", name, arr.shape, step, src.name)
+            image = _strided_read(arr, step)
+    else:
+        arr = open_array(src)
+        if arr.ndim != 3:
+            raise SystemExit(f"make-mask expects a single-channel ZYX volume, got shape {arr.shape}")
+        full_shape = tuple(arr.shape)
+        step = max(1, int(np.ceil(max(arr.shape) / a.max_size)))
+        log.info("reading %s %s every %d voxel(s)", src.name, arr.shape, step)
+        image = _strided_read(arr, step)
+    if a.reference:
+        full_shape = tuple(open_array(Path(a.reference)).shape)
+    full_shape = full_shape or image.shape
+
+    threshold = a.threshold
+    try:
+        threshold = float(threshold)
+    except ValueError:
+        if threshold not in ("otsu", "triangle", "li"):
+            raise SystemExit("--threshold must be otsu, triangle, li or a number")
+    p = np.percentile(image, [1, 50, 99])
+    log.info("mask grid %s for a volume of %s; intensity 1st/50th/99th percentile %.0f / %.0f / %.0f",
+             image.shape, full_shape, *p)
+    mask, value = tissue_mask(image, sigma=a.sigma, threshold=threshold, dilate=a.dilate, min_size=a.min_size)
+    frac = float(mask.mean())
+    log.info("threshold %.1f (%s): %.1f%% of the volume is tissue", value, a.threshold, 100 * frac)
+
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    import tifffile
+
+    tifffile.imwrite(out, mask.astype(np.uint8) * 255, compression="zlib")
+    qc = out.with_name(out.stem + "_qc.png")
+    save_mask_qc(qc, image, mask, f"{src.name}: threshold {value:.0f} ({a.threshold}), {100 * frac:.1f}% tissue")
+    napari_scale = tuple(round(f / m, 4) for f, m in zip(full_shape, mask.shape))
+    blocks = {}
+    for b in a.blocksize:
+        kept, total = block_count(full_shape, (b, b, b), mask)
+        blocks[str(b)] = {"kept": kept, "total": total}
+        log.info("--blocksize %d %d %d: %d of %d blocks contain tissue (%.0f%% of the blocks skipped)",
+                 b, b, b, kept, total, 100 * (1 - kept / total))
+    write_json(out.with_name(out.stem + "_params.json"), {
+        **params(a), "mask_shape": mask.shape, "full_shape": full_shape, "threshold_value": value,
+        "tissue_fraction": frac, "blocks": blocks, "napari_scale": napari_scale, "env": environment_info()})
+    log.info("wrote %s and %s", out, qc.name)
+    log.info("to overlay it in napari on the full-resolution layer, add it with scale=%s (times that layer's scale)",
+             napari_scale)
+
+
+# --------------------------------------------------------------------------------------
 # segment-distributed
 # --------------------------------------------------------------------------------------
 def _release_cellpose_log(image, crop=None):
@@ -878,6 +1045,7 @@ class BlockProgress:
         self.client, self.n_blocks, self.poll, self.heartbeat = client, n_blocks, poll, heartbeat
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
+        self._finished = False
 
     @staticmethod
     def _quiet(record) -> bool:
@@ -894,13 +1062,15 @@ class BlockProgress:
         self._stop.set()
         self._thread.join(timeout=10)
         logging.getLogger("distributed.scheduler").removeFilter(self._quiet)
+        if exc[0] is None and not self._finished:  # the run ended between two polls
+            log.info("progress %s", self.line(self.n_blocks, 0, time.time() - self.t0))
         return False
 
-    def line(self, done: int, running: int, failed: int, elapsed: float) -> str:
+    def line(self, done: int, failed: int, elapsed: float) -> str:
         width = 30
         filled = int(width * done / self.n_blocks) if self.n_blocks else width
         text = (f"[{'#' * filled}{'.' * (width - filled)}] {done}/{self.n_blocks} blocks "
-                f"({100 * done / max(self.n_blocks, 1):.1f}%), {running} running, {_duration(elapsed)} elapsed")
+                f"({100 * done / max(self.n_blocks, 1):.1f}%), {_duration(elapsed)} elapsed")
         if 0 < done < self.n_blocks:
             text += f", ~{_duration(elapsed / done * (self.n_blocks - done))} left"
         if failed:
@@ -915,12 +1085,12 @@ class BlockProgress:
             except Exception:  # the cluster is closing
                 return
             done, failed = states.get("memory", 0), states.get("erred", 0)
-            running = states.get("processing", 0)
             now = time.time()
             if done != last_done or now - last_print >= self.heartbeat:
-                log.info("progress %s", self.line(done, running, failed, now - self.t0))
+                log.info("progress %s", self.line(done, failed, now - self.t0))
                 last_done, last_print = done, now
             if done >= self.n_blocks:
+                self._finished = True
                 log.info("all blocks segmented; merging cells across block edges and writing the labels")
                 return
 
@@ -989,7 +1159,11 @@ def cmd_segment_distributed(a):
         raise SystemExit(f"only {n_blocks} block to process with --blocksize {a.blocksize}"
                          f"{' and this mask' if mask is not None else ''}; use `segment` for a volume this size, "
                          "or a smaller --blocksize")
-    log.info("%d blocks to process", n_blocks)
+    if mask is not None:
+        total = block_count(arr.shape, blocksize)[1]
+        log.info("%d blocks to process: the mask skips %d of %d blocks as background", n_blocks, total - n_blocks, total)
+    else:
+        log.info("%d blocks to process", n_blocks)
     cluster_kwargs = {"n_workers": a.n_workers, "ncpus": a.ncpus, "memory_limit": a.memory_limit,
                       "threads_per_worker": 1}
     if a.cluster_kwargs:
@@ -1321,6 +1495,26 @@ def build_parser():
     p.add_argument("--chunks", type=int, nargs="+", default=[256, 256, 256])
     p.set_defaults(func=cmd_to_zarr)
     subs["to-zarr"] = p
+
+    p = sub.add_parser("make-mask", parents=[common], help="tissue mask so segment-distributed skips background")
+    p.add_argument("--input", help="the volume: .lux.h5/.h5 (a pyramid level is picked), zarr or TIFF")
+    p.add_argument("--h5-dataset", help="HDF5 dataset to read (default: the smallest pyramid level "
+                                        "with a side of at least --max-size)")
+    p.add_argument("--out", help="mask TIFF to write; a _qc.png and _params.json go beside it")
+    p.add_argument("--max-size", type=int, default=256,
+                   help="largest side of the mask grid; bigger inputs are read every Nth voxel. Default: %(default)s")
+    p.add_argument("--threshold", default="otsu",
+                   help="otsu, triangle, li, or an intensity (raw units). Default: %(default)s")
+    p.add_argument("--sigma", type=float, default=2.0, help="Gaussian smoothing in mask voxels. Default: %(default)s")
+    p.add_argument("--dilate", type=int, default=2,
+                   help="grow the mask by this many mask voxels, a safety margin. Default: %(default)s")
+    p.add_argument("--min-size", type=int, default=100,
+                   help="drop specks smaller than this many mask voxels. Default: %(default)s")
+    p.add_argument("--reference", help="full-resolution volume (zarr/TIFF), if --input is a downsampled copy")
+    p.add_argument("--blocksize", type=int, nargs="+", default=[256, 384, 512],
+                   help="block sizes to report the skipped blocks for. Default: 256 384 512")
+    p.set_defaults(func=cmd_make_mask)
+    subs["make-mask"] = p
 
     p = sub.add_parser("segment-distributed", parents=[common], help="blockwise segmentation of huge volumes")
     p.add_argument("--input", help="single-channel ZYX zarr")
