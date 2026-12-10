@@ -13,6 +13,7 @@ Subcommands (run `python cellpose_pipeline.py <cmd> -h` for all options):
   segment              Batch-segment a folder of 2D images or 3D stacks (resumable)
   to-zarr              Convert a TIFF or HDF5 volume to a chunked zarr array (for segment-distributed)
   make-mask            Tissue mask from a low-resolution copy of a volume, so segment-distributed skips background
+  cellfinder           Cell centroids (no masks) with BrainGlobe cellfinder: candidate detection + classification
   segment-distributed  Blockwise segmentation of larger-than-memory zarr volumes
   quantify             Per-object measurements in physical units (works on TIFF masks or label zarrs)
 
@@ -1003,6 +1004,172 @@ def cmd_make_mask(a):
 
 
 # --------------------------------------------------------------------------------------
+# cellfinder (BrainGlobe): centroids instead of masks
+# --------------------------------------------------------------------------------------
+def _luxendo_voxel_size(h5):
+    """(z, y, x) voxel size in um from a Luxendo file's metadata dataset, or None."""
+    if "metadata" not in h5:
+        return None
+    try:
+        raw = h5["metadata"][()]
+        if isinstance(raw, np.ndarray):
+            raw = raw.ravel()[0]
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        voxel = json.loads(raw).get("processingInformation", {}).get("voxel_size_um", {})
+        x = float(voxel.get("width", 0))
+        y = float(voxel.get("height", x) or x)
+        z = float(voxel.get("depth", 0))
+        return (z, y, x) if min(x, y, z) > 0 else None
+    except Exception:
+        return None
+
+
+def _open_lazy(path: Path, h5_dataset: str | None, stack: contextlib.ExitStack):
+    """A 3D volume as a lazy dask array, and its voxel size in um if the file records one."""
+    import dask.array as da
+
+    if path.suffix.lower() in (".h5", ".hdf5"):
+        try:
+            import hdf5plugin  # noqa: F401  (registers compression filters if installed)
+        except ImportError:
+            pass
+        import h5py
+
+        h5 = stack.enter_context(h5py.File(path, "r"))
+        name = h5_dataset or "Data"
+        if name not in h5:
+            raise SystemExit(f"{path.name} has no dataset {name}; pass --h5-dataset")
+        ds = h5[name]
+        chunks = ds.chunks or (min(32, ds.shape[0]), *ds.shape[1:])
+        return da.from_array(ds, chunks=chunks), _luxendo_voxel_size(h5)
+    arr = open_array(path)
+    if hasattr(arr, "chunks") and not isinstance(arr, np.ndarray):  # zarr
+        return da.from_zarr(arr), None
+    return da.from_array(arr, chunks=(min(32, arr.shape[0]), *arr.shape[1:])), None
+
+
+def _cell_type_name(cell, classified: bool) -> str:
+    from brainglobe_utils.cells.cells import Cell
+
+    if cell.type == Cell.CELL:
+        return "cell"
+    if cell.type == Cell.ARTIFACT:
+        return "artifact"
+    return "non_cell" if classified else "candidate"
+
+
+def cmd_cellfinder(a):
+    require(a, "signal", "out")
+    try:
+        import cellfinder  # noqa: F401  (sets keras' backend to torch; must come before keras)
+        from brainglobe_utils.cells.cells import Cell
+        from brainglobe_utils.IO.cells import save_cells
+        from cellfinder.core.main import main as cellfinder_run
+    except ImportError as e:
+        raise SystemExit(f"cellfinder is not installed ({e}). Run: pip install cellfinder")
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        signal, voxel = _open_lazy(Path(a.signal), a.h5_dataset, stack)
+        if signal.ndim != 3:
+            raise SystemExit(f"cellfinder needs a single-channel ZYX volume, got shape {signal.shape}")
+        background = None
+        if a.background:
+            background, _ = _open_lazy(Path(a.background), a.h5_dataset, stack)
+            if background.shape != signal.shape:
+                raise SystemExit(f"background {background.shape} and signal {signal.shape} differ in shape")
+        if a.voxel_size:
+            voxel = tuple(a.voxel_size)
+        if not voxel or len(voxel) != 3:
+            raise SystemExit("pass --voxel-size Z Y X in um (only .lux.h5 files record it)")
+        full_shape = signal.shape
+
+        # an ROI for test runs: the coordinates written out stay those of the full volume
+        offset = np.zeros(3, int)
+        if a.roi:
+            z0, z1, y0, y1, x0, x1 = a.roi
+            roi = (slice(z0, z1), slice(y0, y1), slice(x0, x1))
+            signal = signal[roi]
+            background = background[roi] if background is not None else None
+            offset = np.array([z0, y0, x0])
+        log.info("cellfinder on %s %s (of %s), voxel size %s um, %s", Path(a.signal).name, signal.shape,
+                 full_shape, voxel, "signal + background" if background is not None else "signal only")
+
+        common = dict(signal_array=signal, background_array=background, voxel_sizes=voxel,
+                      n_free_cpus=a.n_free_cpus, torch_device=a.device)
+        detect_kwargs = dict(soma_diameter=a.soma_diameter, ball_xy_size=a.ball_xy_size,
+                             ball_z_size=a.ball_z_size, ball_overlap_fraction=a.ball_overlap_fraction,
+                             log_sigma_size=a.log_sigma_size, n_sds_above_mean_thresh=a.threshold,
+                             soma_spread_factor=a.soma_spread_factor, max_cluster_size=a.max_cluster_size)
+        if a.tile_threshold:  # a second condition: also above the mean of the surrounding tile
+            detect_kwargs.update(n_sds_above_mean_tiled_thresh=a.tile_threshold,
+                                 tiled_thresh_tile_size=a.tile_size)
+        if a.detection_batch_size:
+            detect_kwargs["detection_batch_size"] = a.detection_batch_size
+
+        # 1. candidates (cellfinder draws its own progress bars)
+        t0 = time.time()
+        candidates = cellfinder_run(**common, **detect_kwargs, skip_classification=True)
+        log.info("detection: %d candidates in %s", len(candidates), _duration(time.time() - t0))
+
+        # 2. only those inside the tissue mask
+        if a.mask:
+            mask = np.asarray(open_array(Path(a.mask))) > 0
+            ratio = np.array(mask.shape) / np.array(full_shape)
+            pos = np.array([[c.z, c.y, c.x] for c in candidates], dtype=float).reshape(-1, 3) + offset
+            idx = np.clip((pos * ratio).astype(int), 0, np.array(mask.shape) - 1)
+            inside = mask[tuple(idx.T)] if len(idx) else np.zeros(0, bool)
+            log.info("tissue mask: kept %d of %d candidates", int(inside.sum()), len(candidates))
+            candidates = [c for c, keep in zip(candidates, inside) if keep]
+
+        # 3. cell or not
+        classified = not a.detect_only and len(candidates) > 0
+        cells = candidates
+        if classified:
+            t1 = time.time()
+            classify_kwargs = dict(trained_model=a.trained_model, classification_batch_size=a.batch_size,
+                                   network_voxel_sizes=tuple(a.network_voxel_size),
+                                   normalize_channels=a.normalize)
+            if a.model:
+                classify_kwargs["model"] = a.model
+            # cellfinder downloads its default weights unless it is given weights: a retrained model
+            # stands in for them, so classification also runs on a machine without internet access
+            if a.model_weights or a.trained_model:
+                classify_kwargs["model_weights"] = a.model_weights or a.trained_model
+            cells = cellfinder_run(**common, **classify_kwargs, skip_detection=True, detected_cells=candidates,
+                                   detect_finished_callback=lambda _points: None)
+            n_cells = sum(c.type == Cell.CELL for c in cells)
+            log.info("classification: %d of %d candidates are cells, in %s", n_cells, len(cells),
+                     _duration(time.time() - t1))
+            if len(cells) < len(candidates):
+                # cellfinder classifies a cube around each candidate (50 x 50 x 20 voxels of the network's
+                # voxel size), and skips candidates too near the edge for it to fit
+                log.warning("%d of %d candidates were too close to the edge of the %s for cellfinder's "
+                            "classification cube and were dropped", len(candidates) - len(cells), len(candidates),
+                            "ROI" if a.roi else "volume")
+
+    # coordinates of the full volume, in pixels and um
+    rows = []
+    for c in cells:
+        z, y, x = np.array([c.z, c.y, c.x], dtype=float) + offset
+        rows.append({"z_px": round(z, 2), "y_px": round(y, 2), "x_px": round(x, 2),
+                     "z_um": round(z * voxel[0], 3), "y_um": round(y * voxel[1], 3), "x_um": round(x * voxel[2], 3),
+                     "type": _cell_type_name(c, classified)})
+    write_csv(out / "cellfinder_cells.csv", rows)
+    # napari reads this as a points layer, in um: it lines up with a layer scaled in um (e.g. a .lux.h5 layer)
+    keep = [r for r in rows if r["type"] in ("cell", "candidate")]
+    write_csv(out / "cellfinder_points_um.csv",
+              [{"index": i, "axis-0": r["z_um"], "axis-1": r["y_um"], "axis-2": r["x_um"]} for i, r in enumerate(keep)])
+    shifted = [Cell([c.x + offset[2], c.y + offset[1], c.z + offset[0]], c.type) for c in cells]
+    save_cells(shifted, str(out / "cellfinder_cells.xml"))  # brainglobe's format, e.g. for brainglobe-napari-io
+    write_json(out / "cellfinder_params.json", {
+        **params(a), "voxel_size_um": voxel, "full_shape": full_shape, "roi_offset": offset.tolist(),
+        "n_candidates_written": len(cells), "n_cells": sum(r["type"] == "cell" for r in rows), "env": environment_info()})
+    log.info("wrote %d %s to %s", len(keep), "cells" if classified else "candidates", out / "cellfinder_cells.csv")
+
+
+# --------------------------------------------------------------------------------------
 # segment-distributed
 # --------------------------------------------------------------------------------------
 def _release_cellpose_log(image, crop=None):
@@ -1515,6 +1682,49 @@ def build_parser():
                    help="block sizes to report the skipped blocks for. Default: 256 384 512")
     p.set_defaults(func=cmd_make_mask)
     subs["make-mask"] = p
+
+    p = sub.add_parser("cellfinder", parents=[common],
+                       help="cell centroids with BrainGlobe cellfinder (pip install cellfinder)")
+    p.add_argument("--signal", help="the cell channel: .lux.h5/.h5, zarr or TIFF (ZYX)")
+    p.add_argument("--background", help="optional autofluorescence channel, same shape; without it the "
+                                        "single-channel classifier is used")
+    p.add_argument("--h5-dataset", help="HDF5 dataset to read. Default: Data (full resolution)")
+    p.add_argument("--voxel-size", type=float, nargs=3, help="Z Y X in um (read from .lux.h5 metadata if omitted)")
+    p.add_argument("--out", help="output folder")
+    p.add_argument("--roi", type=int, nargs=6, metavar=("Z0", "Z1", "Y0", "Y1", "X0", "X1"),
+                   help="process only this box (pixels, end excluded), for test runs")
+    p.add_argument("--mask", help="tissue mask from make-mask: candidates outside it are dropped before classification")
+    g = p.add_argument_group("detection (sizes in um)")
+    g.add_argument("--soma-diameter", type=float, default=16, help="expected cell diameter in XY. Default: %(default)s")
+    g.add_argument("--ball-xy-size", type=float, default=6, help="Default: %(default)s")
+    g.add_argument("--ball-z-size", type=float, default=15, help="Default: %(default)s")
+    g.add_argument("--ball-overlap-fraction", type=float, default=0.6, help="Default: %(default)s")
+    g.add_argument("--log-sigma-size", type=float, default=0.2, help="Default: %(default)s")
+    g.add_argument("--threshold", type=float, default=10,
+                   help="standard deviations above the plane mean (n_sds_above_mean_thresh). Default: %(default)s")
+    g.add_argument("--tile-threshold", type=float, default=0,
+                   help="a second condition: also this many standard deviations above the mean of the "
+                        "surrounding tile, against bright regions; 0 = off. Default: %(default)s")
+    g.add_argument("--tile-size", type=float, default=10,
+                   help="tile size for --tile-threshold, in soma diameters. Default: %(default)s")
+    g.add_argument("--soma-spread-factor", type=float, default=1.4, help="Default: %(default)s")
+    g.add_argument("--max-cluster-size", type=float, default=100000, help="um^3. Default: %(default)s")
+    g.add_argument("--detection-batch-size", type=int, help="planes per GPU batch")
+    g = p.add_argument_group("classification")
+    g.add_argument("--detect-only", action="store_true", help="skip classification: write every candidate")
+    g.add_argument("--trained-model", help="a retrained cellfinder model (.keras/.h5)")
+    g.add_argument("--model-weights", help="pretrained weights already downloaded (otherwise fetched into "
+                                           "~/.brainglobe on first use)")
+    g.add_argument("--model", choices=["resnet50_tv", "resnet50_1ch", "resnet50_all"],
+                   help="pretrained weights. Default: resnet50_tv with --background, resnet50_1ch without")
+    g.add_argument("--network-voxel-size", type=float, nargs=3, default=[5, 1, 1],
+                   help="Z Y X um of the data the network was trained on. Default: 5 1 1 (the pretrained models)")
+    g.add_argument("--batch-size", type=int, default=64, help="candidates per classification batch. Default: %(default)s")
+    g.add_argument("--normalize", action="store_true", help="normalise the channels before classification")
+    p.add_argument("--device", help="cuda or cpu (default: cuda when available)")
+    p.add_argument("--n-free-cpus", type=int, default=2, help="CPU cores to leave free. Default: %(default)s")
+    p.set_defaults(func=cmd_cellfinder)
+    subs["cellfinder"] = p
 
     p = sub.add_parser("segment-distributed", parents=[common], help="blockwise segmentation of huge volumes")
     p.add_argument("--input", help="single-channel ZYX zarr")
