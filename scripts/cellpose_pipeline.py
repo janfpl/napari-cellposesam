@@ -936,37 +936,51 @@ def save_mask_qc(path: Path, image: np.ndarray, mask: np.ndarray, title: str = "
     plt.close(fig)
 
 
-def _spot_counts(arr, threshold: float, pool, log_every: float = 0.1):
-    """Per pooled cell of a 3D volume: how many voxels exceed `threshold`, and the brightest voxel.
+def _spot_counts(arr, thresholds, pool, log_every: float = 0.1):
+    """Per pooled cell of a 3D volume: how many voxels exceed each threshold, the brightest voxel,
+    and a histogram of the whole volume's intensities.
 
     Reads the full-resolution volume once, `pool[0]` planes at a time, so a small bright nucleus is
-    not averaged away as it is in a downsampled copy.
+    not averaged away as it is in a downsampled copy; every threshold comes from the same read.
     """
     pz, py, px = pool
     Z, Y, X = arr.shape
     grid = (-(-Z // pz), -(-Y // py), -(-X // px))
-    counts = np.zeros(grid, np.uint32)
+    counts = {t: np.zeros(grid, np.uint32) for t in thresholds}
     peak = np.zeros(grid, np.float32)
+    hist = np.zeros(65536, np.int64)
+    integer = np.issubdtype(arr.dtype, np.integer) and np.dtype(arr.dtype).itemsize <= 2
     next_log = log_every
     t0 = time.time()
     for i, z0 in enumerate(range(0, Z, pz)):
         slab = np.asarray(arr[z0:z0 + pz])
+        if integer:
+            hist += np.bincount(slab.ravel().astype(np.int64) - (0 if slab.min() >= 0 else int(slab.min())),
+                                minlength=65536)[:65536]
         padded = np.zeros((pz, grid[1] * py, grid[2] * px), slab.dtype)
         padded[:slab.shape[0], :Y, :X] = slab
         blocks = padded.reshape(pz, grid[1], py, grid[2], px)
-        counts[i] = (blocks > threshold).sum(axis=(0, 2, 4))
+        for t in thresholds:
+            counts[t][i] = (blocks > t).sum(axis=(0, 2, 4))
         peak[i] = blocks.max(axis=(0, 2, 4))
         if (i + 1) / grid[0] >= next_log:
             done = (i + 1) / grid[0]
             log.info("read %d%% of the planes, %s left", round(100 * done), _duration((time.time() - t0) / done * (1 - done)))
             next_log += log_every
-    return counts, peak
+    return counts, peak, (hist if integer else None)
+
+
+def _percentiles_from_hist(hist, qs):
+    cdf = np.cumsum(hist) / max(hist.sum(), 1)
+    return [int(np.searchsorted(cdf, q / 100)) for q in qs]
 
 
 def make_spot_mask(a, src: Path):
-    """make-mask --spots: where the bright cells are, on a grid of pooled voxels."""
+    """make-mask --spots: where the bright cells are, on a grid of pooled voxels; one mask per threshold."""
     from scipy import ndimage as ndi
+    import tifffile
 
+    thresholds = sorted(set(a.spots))
     with contextlib.ExitStack() as stack:
         if src.suffix.lower() in (".h5", ".hdf5"):
             # full resolution by default: a pyramid level averages small bright nuclei into the tissue
@@ -977,30 +991,45 @@ def make_spot_mask(a, src: Path):
             raise SystemExit(f"make-mask expects a single-channel ZYX volume, got shape {arr.shape}")
         full_shape = tuple(arr.shape)
         pool = tuple(a.pool)
-        log.info("spot mask of %s %s: voxels above %g, pooled %s", src.name, full_shape, a.spots, pool)
-        counts, peak = _spot_counts(arr, a.spots, pool)
-    mask = counts >= a.min_voxels  # a few hot pixels are not a cell
-    n_spots = int(ndi.label(mask, structure=np.ones((3, 3, 3)))[1])
-    dilate = 1 if a.dilate is None else a.dilate
-    if dilate > 0:
-        mask = ndi.binary_dilation(mask, structure=ndi.generate_binary_structure(3, 1), iterations=dilate)
-    frac = float(mask.mean())
-    log.info("%d bright spots (groups of touching pooled cells with >= %d voxels above %g); the mask "
-             "covers %.2f%% of the volume", n_spots, a.min_voxels, a.spots, 100 * frac)
+        log.info("spot masks of %s %s: voxels above %s, pooled %s", src.name, full_shape,
+                 ", ".join(f"{t:g}" for t in thresholds), pool)
+        counts, peak, hist = _spot_counts(arr, thresholds, pool)
+
+    qs = (50, 90, 99, 99.9, 99.99, 99.999)
+    if hist is not None:
+        log.info("intensity percentiles of the whole volume: %s",
+                 ", ".join(f"{q:g}%: {v}" for q, v in zip(qs, _percentiles_from_hist(hist, qs))))
+    # the brightest voxel of each pooled cell: where the bright cells sit is plain in its upper percentiles
+    pk = np.percentile(peak, (50, 90, 99, 99.9))
+    log.info("brightest voxel per pooled cell, percentiles 50/90/99/99.9%%: %.0f / %.0f / %.0f / %.0f", *pk)
 
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    import tifffile
-
-    tifffile.imwrite(out, mask.astype(np.uint8) * 255, compression="zlib")
-    qc = out.with_name(out.stem + "_qc.png")
-    save_mask_qc(qc, peak, mask, f"{src.name}: voxels above {a.spots:g}, {n_spots} spots, "
-                                 f"{100 * frac:.2f}% of the volume (image: brightest voxel per pooled cell)")
+    dilate = 1 if a.dilate is None else a.dilate
+    results = []
+    for t in thresholds:
+        mask = counts[t] >= a.min_voxels  # a few hot pixels are not a cell
+        n_spots = int(ndi.label(mask, structure=np.ones((3, 3, 3)))[1])
+        if dilate > 0:
+            mask = ndi.binary_dilation(mask, structure=ndi.generate_binary_structure(3, 1), iterations=dilate)
+        frac = float(mask.mean())
+        path = out if len(thresholds) == 1 else out.with_name(f"{out.stem}_{t:g}{out.suffix}")
+        tifffile.imwrite(path, mask.astype(np.uint8) * 255, compression="zlib")
+        save_mask_qc(path.with_name(path.stem + "_qc.png"), peak, mask,
+                     f"{src.name}: voxels above {t:g}, {n_spots} spots, {100 * frac:.2f}% of the volume "
+                     "(image: brightest voxel per pooled cell)")
+        results.append({"threshold": t, "mask": str(path), "n_spots": n_spots, "mask_fraction": frac})
+    log.info("threshold -> bright spots (mask voxels with >= %d voxels above it):", a.min_voxels)
+    for r in results:
+        log.info("  %8g -> %7d spots, %.2f%% of the volume   %s", r["threshold"], r["n_spots"],
+                 100 * r["mask_fraction"], Path(r["mask"]).name)
+    log.info("A good threshold sits on a plateau: the spot count changes little between neighbouring thresholds, "
+             "because it is above the tissue and below the cells. Check its _qc.png, then run segment-spots "
+             "--spot-mask <that mask> --dry-run")
     write_json(out.with_name(out.stem + "_params.json"), {
-        **params(a), "mode": "spots", "mask_shape": mask.shape, "full_shape": full_shape, "n_spots": n_spots,
-        "mask_fraction": frac, "env": environment_info()})
-    log.info("wrote %s and %s; run segment-spots --spot-mask %s --dry-run to see the work it saves",
-             out, qc.name, out)
+        **params(a), "mode": "spots", "mask_shape": counts[thresholds[0]].shape, "full_shape": full_shape,
+        "results": results, "env": environment_info(),
+        "percentiles": dict(zip(map(str, qs), _percentiles_from_hist(hist, qs))) if hist is not None else None})
 
 
 def cmd_make_mask(a):
@@ -1922,9 +1951,10 @@ def build_parser():
     p.add_argument("--blocksize", type=int, nargs="+", default=[256, 384, 512],
                    help="block sizes to report the skipped blocks for. Default: 256 384 512")
     g = p.add_argument_group("spot mask (for segment-spots)")
-    g.add_argument("--spots", type=float, metavar="INTENSITY",
-                   help="mark bright spots instead of tissue: voxels above this intensity (raw units), read "
-                        "at full resolution")
+    g.add_argument("--spots", type=float, nargs="+", metavar="INTENSITY",
+                   help="mark bright spots instead of tissue: voxels above this intensity (raw units), read at "
+                        "full resolution. Give several (e.g. 400 500 600 800) to compare them from one read: "
+                        "one mask each, named <out>_<threshold>.tif")
     g.add_argument("--pool", type=int, nargs=3, default=[4, 16, 16], metavar=("Z", "Y", "X"),
                    help="voxels per mask voxel with --spots. Default: 4 16 16")
     g.add_argument("--min-voxels", type=int, default=8,
