@@ -14,6 +14,7 @@ Subcommands (run `python cellpose_pipeline.py <cmd> -h` for all options):
   to-zarr              Convert a TIFF or HDF5 volume to a chunked zarr array (for segment-distributed)
   make-mask            Tissue mask from a low-resolution copy of a volume, so segment-distributed skips background
   cellfinder           Cell centroids (no masks) with BrainGlobe cellfinder: candidate detection + classification
+  segment-spots        3D segmentation only in boxes around bright spots (from make-mask --spots), for sparse cells
   segment-distributed  Blockwise segmentation of larger-than-memory zarr volumes
   quantify             Per-object measurements in physical units (works on TIFF masks or label zarrs)
 
@@ -935,9 +936,80 @@ def save_mask_qc(path: Path, image: np.ndarray, mask: np.ndarray, title: str = "
     plt.close(fig)
 
 
+def _spot_counts(arr, threshold: float, pool, log_every: float = 0.1):
+    """Per pooled cell of a 3D volume: how many voxels exceed `threshold`, and the brightest voxel.
+
+    Reads the full-resolution volume once, `pool[0]` planes at a time, so a small bright nucleus is
+    not averaged away as it is in a downsampled copy.
+    """
+    pz, py, px = pool
+    Z, Y, X = arr.shape
+    grid = (-(-Z // pz), -(-Y // py), -(-X // px))
+    counts = np.zeros(grid, np.uint32)
+    peak = np.zeros(grid, np.float32)
+    next_log = log_every
+    t0 = time.time()
+    for i, z0 in enumerate(range(0, Z, pz)):
+        slab = np.asarray(arr[z0:z0 + pz])
+        padded = np.zeros((pz, grid[1] * py, grid[2] * px), slab.dtype)
+        padded[:slab.shape[0], :Y, :X] = slab
+        blocks = padded.reshape(pz, grid[1], py, grid[2], px)
+        counts[i] = (blocks > threshold).sum(axis=(0, 2, 4))
+        peak[i] = blocks.max(axis=(0, 2, 4))
+        if (i + 1) / grid[0] >= next_log:
+            done = (i + 1) / grid[0]
+            log.info("read %d%% of the planes, %s left", round(100 * done), _duration((time.time() - t0) / done * (1 - done)))
+            next_log += log_every
+    return counts, peak
+
+
+def make_spot_mask(a, src: Path):
+    """make-mask --spots: where the bright cells are, on a grid of pooled voxels."""
+    from scipy import ndimage as ndi
+
+    with contextlib.ExitStack() as stack:
+        if src.suffix.lower() in (".h5", ".hdf5"):
+            # full resolution by default: a pyramid level averages small bright nuclei into the tissue
+            arr, _ = _open_lazy(src, a.h5_dataset or "Data", stack)
+        else:
+            arr = open_array(src)
+        if arr.ndim != 3:
+            raise SystemExit(f"make-mask expects a single-channel ZYX volume, got shape {arr.shape}")
+        full_shape = tuple(arr.shape)
+        pool = tuple(a.pool)
+        log.info("spot mask of %s %s: voxels above %g, pooled %s", src.name, full_shape, a.spots, pool)
+        counts, peak = _spot_counts(arr, a.spots, pool)
+    mask = counts >= a.min_voxels  # a few hot pixels are not a cell
+    n_spots = int(ndi.label(mask, structure=np.ones((3, 3, 3)))[1])
+    dilate = 1 if a.dilate is None else a.dilate
+    if dilate > 0:
+        mask = ndi.binary_dilation(mask, structure=ndi.generate_binary_structure(3, 1), iterations=dilate)
+    frac = float(mask.mean())
+    log.info("%d bright spots (groups of touching pooled cells with >= %d voxels above %g); the mask "
+             "covers %.2f%% of the volume", n_spots, a.min_voxels, a.spots, 100 * frac)
+
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    import tifffile
+
+    tifffile.imwrite(out, mask.astype(np.uint8) * 255, compression="zlib")
+    qc = out.with_name(out.stem + "_qc.png")
+    save_mask_qc(qc, peak, mask, f"{src.name}: voxels above {a.spots:g}, {n_spots} spots, "
+                                 f"{100 * frac:.2f}% of the volume (image: brightest voxel per pooled cell)")
+    write_json(out.with_name(out.stem + "_params.json"), {
+        **params(a), "mode": "spots", "mask_shape": mask.shape, "full_shape": full_shape, "n_spots": n_spots,
+        "mask_fraction": frac, "env": environment_info()})
+    log.info("wrote %s and %s; run segment-spots --spot-mask %s --dry-run to see the work it saves",
+             out, qc.name, out)
+
+
 def cmd_make_mask(a):
     require(a, "input", "out")
     src = Path(a.input)
+    if a.spots is not None:
+        return make_spot_mask(a, src)
+    if a.dilate is None:
+        a.dilate = 2
     full_shape = None
     if src.suffix.lower() in (".h5", ".hdf5"):
         try:
@@ -1167,6 +1239,175 @@ def cmd_cellfinder(a):
         **params(a), "voxel_size_um": voxel, "full_shape": full_shape, "roi_offset": offset.tolist(),
         "n_candidates_written": len(cells), "n_cells": sum(r["type"] == "cell" for r in rows), "env": environment_info()})
     log.info("wrote %d %s to %s", len(keep), "cells" if classified else "candidates", out / "cellfinder_cells.csv")
+
+
+# --------------------------------------------------------------------------------------
+# segment-spots: 3D segmentation in boxes around bright spots
+# --------------------------------------------------------------------------------------
+def _tiles_3d(shape, anisotropy: float, rescale: float = 1.0, bsize: int = 256) -> int:
+    """Rough number of network tiles cellpose's 3D run makes for a ZYX box (all three passes)."""
+    def n(length):
+        return 1 if length <= bsize else math.ceil(1.2 * length / bsize)
+
+    z = max(1, int(shape[0] * (anisotropy or 1) * rescale))
+    y, x = max(1, int(shape[1] * rescale)), max(1, int(shape[2] * rescale))
+    return z * n(y) * n(x) + x * n(z) * n(y) + y * n(z) * n(x)
+
+
+def distributed_tiles(shape, blocksize, overlap, anisotropy, rescale=1.0, mask=None) -> int:
+    """Rough network tiles of segment-distributed: every block, read with its overlap on each side."""
+    shape, blocksize = np.array(shape), np.array(blocksize)
+    nblocks = np.ceil(shape / blocksize).astype(int)
+    if mask is not None:
+        mask_blocksize = np.round(np.array(mask.shape) / shape * blocksize).astype(int)
+    total = 0
+    for index in np.ndindex(*nblocks):
+        if mask is not None:
+            m0 = mask_blocksize * index
+            if not np.any(mask[tuple(slice(a, b) for a, b in zip(m0, np.minimum(mask.shape, m0 + mask_blocksize)))]):
+                continue
+        start = np.maximum(0, blocksize * index - overlap)
+        stop = np.minimum(shape, blocksize * index + blocksize + overlap)
+        total += _tiles_3d(stop - start, anisotropy, rescale)
+    return total
+
+
+def spot_boxes(mask, full_shape, margin, merge, max_box):
+    """Boxes of the full volume to segment around the spots: [(core, padded)] of slice tuples.
+
+    A core is the bounding box of one group of spots (spots closer than `merge` form one group),
+    cut into pieces of at most `max_box`; the padded box adds `margin` voxels of context on every
+    side. A cell belongs to a box when its centroid lies in the core. Padded boxes, and the cores of
+    neighbouring groups, may overlap: segment-spots skips a cell another box has already written.
+    """
+    from scipy import ndimage as ndi
+
+    full_shape = np.array(full_shape)
+    f = full_shape / np.array(mask.shape)  # full voxels per mask voxel
+    m = mask
+    for axis, g in enumerate(np.ceil(np.array(merge) / 2 / f).astype(int)):
+        if g > 0:  # spots this close are segmented together, which costs less than two padded boxes
+            m = ndi.maximum_filter1d(m.astype(np.uint8), size=2 * g + 1, axis=axis) > 0
+    lab, _ = ndi.label(m, structure=np.ones((3, 3, 3)))
+    out = []
+    for b in ndi.find_objects(lab):
+        start = np.floor(np.array([s.start for s in b]) * f).astype(int)
+        stop = np.minimum(full_shape, np.ceil(np.array([s.stop for s in b]) * f).astype(int))
+        n_split = np.ceil((stop - start) / np.array(max_box)).astype(int)
+        edges = [np.linspace(a, c, k + 1).round().astype(int) for a, c, k in zip(start, stop, n_split)]
+        for idx in np.ndindex(*n_split):
+            c0 = np.array([e[i] for e, i in zip(edges, idx)])
+            c1 = np.array([e[i + 1] for e, i in zip(edges, idx)])
+            p0 = np.maximum(0, c0 - np.array(margin))
+            p1 = np.minimum(full_shape, c1 + np.array(margin))
+            out.append((tuple(slice(int(a), int(c)) for a, c in zip(c0, c1)),
+                        tuple(slice(int(a), int(c)) for a, c in zip(p0, p1))))
+    return out
+
+
+def cmd_segment_spots(a):
+    require(a, "input", "spot_mask", "out")
+    import tifffile
+    from scipy import ndimage as ndi
+
+    anis = a.anisotropy or 1.0
+    diameter = a.diameter
+    margin_xy = a.margin if a.margin is not None else int(round(2 * diameter))
+    margin = (math.ceil(margin_xy / anis), margin_xy, margin_xy)
+    merge = (math.ceil(a.merge_distance / anis), a.merge_distance, a.merge_distance)
+    with contextlib.ExitStack() as stack:
+        if Path(a.input).suffix.lower() in (".h5", ".hdf5"):
+            arr, _ = _open_lazy(Path(a.input), a.h5_dataset, stack)
+        else:
+            arr = open_array(Path(a.input))
+        if arr.ndim != 3:
+            raise SystemExit(f"segment-spots expects a single-channel ZYX volume, got shape {arr.shape}")
+        full_shape = tuple(arr.shape)
+        mask = tifffile.imread(a.spot_mask) > 0
+        boxes = spot_boxes(mask, full_shape, margin, merge, tuple(a.max_box))
+        if not boxes:
+            raise SystemExit("the spot mask is empty: lower make-mask --spots")
+
+        rescale = 30.0 / diameter if diameter else 1.0
+        work = [_tiles_3d([s.stop - s.start for s in padded], anis, rescale) for _, padded in boxes]
+        voxels = sum(np.prod([s.stop - s.start for s in padded]) for _, padded in boxes)
+        blocks = distributed_tiles(full_shape, (512, 512, 512), int(round(2 * diameter)), anis, rescale)
+        log.info("%d boxes, with their margins %.1f%% of the volume's voxels: about %d network tiles, against "
+                 "%d for segment-distributed with 512 blocks and no mask (%.2fx its work, so about %.1fx %s)",
+                 len(boxes), 100 * voxels / np.prod(full_shape), sum(work), blocks, sum(work) / blocks,
+                 max(blocks, 1) / max(sum(work), 1) if sum(work) <= blocks else sum(work) / max(blocks, 1),
+                 "faster" if sum(work) <= blocks else "SLOWER: use segment-distributed (with a tissue mask)")
+        if a.dry_run:
+            return
+
+        import zarr
+
+        out = Path(a.out)
+        state_path = out.with_name(out.stem + "_spots_state.json")
+        key = {"input": str(Path(a.input).resolve()), "spot_mask": str(Path(a.spot_mask).resolve()),
+               "shape": list(full_shape), "n_boxes": len(boxes), "margin": list(margin), "max_box": list(a.max_box),
+               "model": a.model, "diameter": diameter, "anisotropy": a.anisotropy}
+        state = None
+        if state_path.exists() and out.exists() and not a.overwrite:
+            state = json.loads(state_path.read_text())
+            if state.get("key") != key:
+                raise SystemExit(f"{out} was made with other settings or inputs; pass --overwrite to start again")
+            log.info("resuming: %d of %d boxes are done", len(state["done"]), len(boxes))
+        if state is None:
+            labels = zarr.open(str(out), mode="w", shape=full_shape, chunks=(64, 256, 256), dtype=np.uint32,
+                               fill_value=0)
+            state = {"key": key, "done": [], "next_label": 1, "cells": 0}
+        else:
+            labels = zarr.open(str(out), mode="r+")
+        done = set(state["done"])
+
+        model = load_model(a.model, a.cpu)
+        eval_kwargs = {"diameter": diameter, "do_3D": True, "z_axis": 0, "anisotropy": a.anisotropy,
+                       "min_size": a.min_size, "cellprob_threshold": a.cellprob_threshold,
+                       "flow3D_smooth": flow_smooth_arg(a.flow3d_smooth), "batch_size": a.batch_size,
+                       "normalize": ({"lowhigh": [float(v) for v in a.norm_range]} if a.norm_range else True)}
+        total_work = sum(w for i, w in enumerate(work) if i not in done)
+        work_done, t0 = 0, time.time()
+        for i, (core, padded) in enumerate(boxes):
+            if i in done:
+                continue
+            img = np.asarray(arr[padded])
+            masks = np.asarray(model.eval(img, **eval_kwargs)[0])
+            ids = np.arange(1, int(masks.max()) + 1)
+            kept = 0
+            if len(ids):
+                centres = np.array(ndi.center_of_mass(np.ones_like(masks, np.uint8), masks, ids)).reshape(-1, 3)
+                centres += [s.start for s in padded]
+                keep = np.all([(centres[:, k] >= core[k].start) & (centres[:, k] < core[k].stop)
+                               for k in range(3)], axis=0)
+                if a.keep_bright is not None:  # only cells with a bright voxel: the spots, not dim tissue
+                    keep &= np.asarray(ndi.maximum(img, masks, ids)) >= a.keep_bright
+                region = labels[padded]
+                if keep.any() and region.any():  # cells an overlapping box has already written
+                    sizes = np.asarray(ndi.sum(np.ones_like(masks, np.uint8), masks, ids))
+                    taken = np.asarray(ndi.sum(region > 0, masks, ids))
+                    keep &= taken < 0.3 * sizes
+                kept = int(keep.sum())
+                if kept:
+                    remap = np.zeros(int(masks.max()) + 1, np.uint32)
+                    remap[ids[keep]] = np.arange(state["next_label"], state["next_label"] + kept, dtype=np.uint32)
+                    new = remap[masks]
+                    write = (new > 0) & (region == 0)  # a cell already written by a neighbouring box stays
+                    region[write] = new[write]
+                    labels[padded] = region
+                    state["next_label"] += kept
+            state["cells"] += kept
+            state["done"].append(i)
+            state_path.write_text(json.dumps(state))
+            work_done += work[i]
+            elapsed = time.time() - t0
+            log.info("box %d/%d %s: %d cells (%d in all), %s elapsed, ~%s left", len(state["done"]), len(boxes),
+                     "x".join(str(s.stop - s.start) for s in padded), kept, state["cells"], _duration(elapsed),
+                     _duration(elapsed / work_done * (total_work - work_done)) if work_done else "?")
+    write_json(out.with_name(out.stem + "_params.json"), {
+        **params(a), "n_boxes": len(boxes), "n_cells": state["cells"], "eval_kwargs": {
+            k: v for k, v in eval_kwargs.items() if k != "flow3D_smooth"}, "env": environment_info()})
+    log.info("segmented %d cells in %d boxes -> %s", state["cells"], len(boxes), out)
 
 
 # --------------------------------------------------------------------------------------
@@ -1673,15 +1914,52 @@ def build_parser():
     p.add_argument("--threshold", default="otsu",
                    help="otsu, triangle, li, or an intensity (raw units). Default: %(default)s")
     p.add_argument("--sigma", type=float, default=2.0, help="Gaussian smoothing in mask voxels. Default: %(default)s")
-    p.add_argument("--dilate", type=int, default=2,
-                   help="grow the mask by this many mask voxels, a safety margin. Default: %(default)s")
+    p.add_argument("--dilate", type=int, default=None,
+                   help="grow the mask by this many mask voxels, a safety margin. Default: 2 (1 with --spots)")
     p.add_argument("--min-size", type=int, default=100,
                    help="drop specks smaller than this many mask voxels. Default: %(default)s")
     p.add_argument("--reference", help="full-resolution volume (zarr/TIFF), if --input is a downsampled copy")
     p.add_argument("--blocksize", type=int, nargs="+", default=[256, 384, 512],
                    help="block sizes to report the skipped blocks for. Default: 256 384 512")
+    g = p.add_argument_group("spot mask (for segment-spots)")
+    g.add_argument("--spots", type=float, metavar="INTENSITY",
+                   help="mark bright spots instead of tissue: voxels above this intensity (raw units), read "
+                        "at full resolution")
+    g.add_argument("--pool", type=int, nargs=3, default=[4, 16, 16], metavar=("Z", "Y", "X"),
+                   help="voxels per mask voxel with --spots. Default: 4 16 16")
+    g.add_argument("--min-voxels", type=int, default=8,
+                   help="a mask voxel is a spot when at least this many of its voxels are above --spots, "
+                        "so hot pixels are ignored. Default: %(default)s")
     p.set_defaults(func=cmd_make_mask)
     subs["make-mask"] = p
+
+    p = sub.add_parser("segment-spots", parents=[common],
+                       help="3D segmentation only in boxes around bright spots (make-mask --spots)")
+    p.add_argument("--input", help="the volume: zarr, TIFF or .lux.h5/.h5 (ZYX)")
+    p.add_argument("--h5-dataset", help="HDF5 dataset to read. Default: Data")
+    p.add_argument("--spot-mask", help="mask TIFF from make-mask --spots")
+    p.add_argument("--out", help="output labels .zarr (a _spots_state.json beside it lets a stopped run resume)")
+    add_model_args(p)
+    p.add_argument("--diameter", type=float, default=30, help="Default: %(default)s (no rescaling for cpsam)")
+    p.add_argument("--anisotropy", type=float, default=None)
+    p.add_argument("--min-size", type=int, default=15)
+    p.add_argument("--cellprob-threshold", type=float, default=0.0)
+    p.add_argument("--flow3d-smooth", type=float, nargs="+")
+    p.add_argument("--norm-range", type=float, nargs=2, metavar=("LOW", "HIGH"),
+                   help="fixed intensities for 0 and 1, the same in every box (e.g. 50 2000); default: "
+                        "cellpose's 1st-99th percentile of each box")
+    p.add_argument("--margin", type=int, default=None,
+                   help="context around the spots in XY pixels (Z: divided by the anisotropy). Default: 2 x diameter")
+    p.add_argument("--merge-distance", type=int, default=64,
+                   help="spots closer than this (XY pixels) share a box. Default: %(default)s")
+    p.add_argument("--max-box", type=int, nargs=3, default=[256, 512, 512], metavar=("Z", "Y", "X"),
+                   help="larger boxes are split into pieces of at most this size (plus margin). Default: 256 512 512")
+    p.add_argument("--keep-bright", type=float, metavar="INTENSITY",
+                   help="keep only cells whose brightest voxel reaches this intensity")
+    p.add_argument("--dry-run", action="store_true", help="only report the boxes and the work they need")
+    p.add_argument("--overwrite", action="store_true", help="start again instead of resuming")
+    p.set_defaults(func=cmd_segment_spots)
+    subs["segment-spots"] = p
 
     p = sub.add_parser("cellfinder", parents=[common],
                        help="cell centroids with BrainGlobe cellfinder (pip install cellfinder)")
