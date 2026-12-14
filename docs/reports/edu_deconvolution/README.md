@@ -20,6 +20,15 @@ The best pipeline is wavelet-FFT destriping followed by 10 iterations of plain R
 
 The gains are modest. Deconvolution makes nuclei more compact in z and easier to separate from tissue, but it does not reveal many more cells. Leonardo DeStripe, longer RL runs and RL with TV regularisation all scored worse; details follow.
 
+**Follow-up: [Noise2Void denoising vs deconvolution vs both](n2v_denoising.md).** Adding N2V between destriping and RL (destripe → N2V → RL10) improves on this pipeline. On the same benchmarks:
+
+- Median SNR rises to 19.6 (from 18.7).
+- Pixel noise drops about 4×.
+- Axial FWHM is 7.08 µm (from 7.23), with half the halo.
+- 20 RL iterations become usable (axial FWHM 6.81 µm).
+
+That full stack takes 50 min. Stock Cellpose finds 7–9 fewer objects on it, so the current file is still the one recommended for segmentation.
+
 ![Raw, destriped, previous RL-TV default and the recommended pipeline on the test slab](figures/recommended_vs_raw.png)
 
 ## Data, optics and PSF model
@@ -230,6 +239,7 @@ The analysis ran on the acquisition workstation; data and scripts live there und
 | --- | --- |
 | `edu/Cam_right_00000_destriped_rl8um10it.lux.h5` | **Final output:** destriped and deconvolved stack, Luxendo layout with pyramid; background 113 added back |
 | `edu/Cam_right_00000_destriped.lux.h5` | Destriped stack only |
+| `edu/Cam_right_00000_destriped_n2v_rl8um10it.lux.h5` and the other `_n2v` files | Destripe → N2V → RL outputs; see [n2v_denoising.md](n2v_denoising.md) |
 | `results/decon/full_stack.py` | Full-stack pipeline (`full` mode); `test` mode checks it against the sweep |
 | `results/decon/full_stack.log` | Timings of the full run |
 | `results/decon/sweep/sweep.py`, `sweep_report.md` | Parameter sweep (stages A–R) and its full report |
