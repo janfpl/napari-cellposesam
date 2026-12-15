@@ -11,6 +11,7 @@ This package holds changes to the napari-cellposesam plugin (an Apple-GPU fix, a
 | `napari_cellposesam/_progress.py` | New module: tile counting and the progress bar | New file, same folder |
 | `napari_cellposesam/_scroll_dock.py` | New module: the widget napari docks, a scroll area holding the cellpose widget and the Cell groups section | New file, same folder |
 | `napari_cellposesam/_cell_groups.py`, `_session.py`, `classify_cells.py` | New modules: the Cell groups section, session save/open, and the classifier (same file as `scripts/classify_cells.py`) | New files, same folder |
+| `napari_cellposesam/colabel.py` | New module and `colabel-cells` command: co-labelling of nuclear markers in terabyte volumes (change 7) | New file, same folder |
 | `napari_cellposesam/_luxendo.py` | New module: the Luxendo `.lux.h5` reader and the widget's open buttons (change 6) | New file, same folder |
 | `napari_cellposesam/napari.yaml`, `pyproject.toml` | Manifest (dock entry point, session and Luxendo readers) and package dependencies | Replace the same files |
 | `scripts/cellpose_pipeline.py` | Command-line pipeline: crops, training, evaluation, batch segmentation, quantification | `scripts/` |
@@ -120,6 +121,23 @@ Reads Luxendo light-sheet volumes, ported from the Luxendo support in [shifter](
 - **Sessions.** A folder read gives several layers of the same shape, so reopening a session now picks the layer whose name matches. Without this every channel would reopen as the first channel.
 
 New dependencies: h5py and dask (dask already comes with napari).
+
+### 7. `colabel-cells`: co-labelling of nuclear markers at scale (new `colabel.py`)
+
+Counts which reference-channel nuclei (EdU+) co-label with nuclear markers (Sox9, Olig2), straight from `.lux.h5` volumes, without segmentation masks. See the README for the workflow; in outline:
+
+- **Detection.**
+  - Block-wise, multiprocess and resumable. Each block is written to `OUT/blocks/` as it finishes, and finished blocks are skipped on a rerun. Blocks outside the tissue, found from an Otsu mask of the coarsest pyramid level, are skipped altogether.
+  - Nucleus centres come from a difference-of-Gaussians filter tuned to the nuclear radius per axis, so anisotropic voxels are handled. Local maxima are taken with a separable box filter (over three times faster end to end than an ellipsoidal one, which took 75% of the time) and kept above `--min-snr` noise SDs.
+  - A Hessian test (`--min-blobness`, λmax/λmin in radius units) rejects edges and ridges. Without it, the tissue surface gave false nuclei.
+  - Peaks closer than a nuclear radius across block edges are merged.
+- **Measurement.** Each channel is measured as the mean in a sphere (`--sphere-frac` 0.6) and the 25th percentile in a background shell (`--shell` 1.5–2.5 × the radius). The same measurement at random tissue positions gives the empirical null.
+- **Classification.**
+  - The default rule, `null`, sets each threshold at the null's mode + k × its lower-side SD (contamination by positive nuclei only adds high values), and at least `--min-fold` × the background contrast.
+  - `gmm` (two-component mixture) and `otsu` are always computed. A warning appears when they would change more than `--disagree-pct` of the calls. The mixture fit is not the default: dim and bright EdU (early and mid S phase) can look like two populations.
+  - `calibrate` replaces the automatic thresholds with the ones that agree best (maximum κ) with blinded manual calls from `review`, and reports a cross-validated κ. `classify` uses `OUT/calibration.json` from then on. `review --name` rounds never repeat cells, so `agreement` on a later round is an independent validation.
+  - Warnings flag possible bleed-through (Spearman ρ > 0.3 with p < 0.01 between the reference and the marker in marker-negative cells) and depth drift (% positive in Z thirds differing by more than 15 points).
+- **Tests.** `tests/test_colabel.py` runs on a synthetic volume with known answers: dim and bright punctate EdU, faint EdU− nuclei, depth attenuation, a tissue edge and pyramids. It checks detection, calls, resume, calibration and an independent validation round.
 
 ## Put the changes into your fork
 

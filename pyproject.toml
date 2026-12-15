@@ -71,6 +71,7 @@ testing = [
 
 [project.scripts]
 classify-cells = "napari_cellposesam.classify_cells:main"
+colabel-cells = "napari_cellposesam.colabel:main"
 
 [project.entry-points."napari.manifest"]
 napari-cellposesam = "napari_cellposesam:napari.yaml"
