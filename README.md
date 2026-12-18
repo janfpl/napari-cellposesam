@@ -31,6 +31,7 @@ This fork ([janfpl/napari-cellposesam](https://github.com/janfpl/napari-cellpose
   - Save and reopen whole napari sessions.
 - **Luxendo `.lux.h5` import:** open Luxendo light-sheet volumes (one HDF5 file per channel) lazily, as multiscale layers when the files carry resolution pyramids, scaled in µm from their metadata, and segment them at full resolution. See [Opening Luxendo `.lux.h5` volumes](#opening-luxendo-luxh5-volumes).
 - **Segment an ROI:** test settings on a rectangle and a range of planes of a large stack, without cropping it first. Only that region is read and segmented, and the results line up with the full image. See [Segmenting an ROI](#segmenting-an-roi).
+- **Co-labelling at scale (`colabel-cells`):** counts which EdU+ (or any reference-channel) nuclei co-label with nuclear markers such as Sox9 and Olig2 across terabyte light-sheet volumes, without segmentation masks. See [Co-labelling of nuclear markers](#co-labelling-of-nuclear-markers-colabel-cells).
 - **Scripts** in [`scripts/`](scripts) for whole datasets on the command line:
   - `cellpose_pipeline.py`: training, evaluation, tiled 2D and 3D segmentation, zarr conversion and quantification;
   - `classify_cells.py`: the same classifier as the Cell groups section.
@@ -203,6 +204,36 @@ Luxendo acquisitions store one channel per flat HDF5 file: the full-resolution v
 4. Click **run segmentation**.
 
 Only the ROI is read from disk, so this works on lazily loaded `.lux.h5` and zarr layers. The results (`<image>_roi_cp_masks_000` and the rest) are placed over the ROI in the full image, and a hidden `<image>_roi` layer holds the ROI's image so the Cell groups section can measure the cells.
+
+### Co-labelling of nuclear markers (`colabel-cells`)
+
+`colabel-cells` answers questions such as "what fraction of EdU+ nuclei are Sox9+, Olig2+ or both?" for whole light-sheet volumes. It is object-based co-labelling (cell counts and percentages), not pixel colocalization coefficients such as Pearson's or Manders'. Those coefficients measure signal overlap, not which cells carry a marker. When every marker is nuclear, a sphere at the centre of each nucleus measures it as well as a mask does, at a fraction of the cost. So `colabel-cells` detects nucleus centres instead of segmenting.
+
+```
+colabel-cells run --ref EdU=ch0.lux.h5 --marker Sox9=ch1.lux.h5 --marker Olig2=ch2.lux.h5 \
+    --out results/animal1 --nucleus-diameter-um 8 --workers 16
+colabel-cells review    --out results/animal1 --n 150                    # blinded calibration round
+colabel-cells view      --out results/animal1 --review                   # score review.csv: 1 / 0 per channel
+colabel-cells calibrate --out results/animal1
+colabel-cells classify  --out results/animal1                            # now with calibrated thresholds
+colabel-cells review    --out results/animal1 --name validation --n 150  # independent round
+colabel-cells view      --out results/animal1 --review --name validation
+colabel-cells agreement --out results/animal1 --name validation          # kappa to report
+colabel-cells combine results/*/ --out results/all.csv                   # one row per animal
+```
+
+- **Detection.** The volume is processed in blocks, in parallel and resumable, reading `.lux.h5` files directly at any pyramid level (`--level`). Blocks outside the tissue are skipped, using the coarsest pyramid level to find them. Nucleus centres are found with a blob filter tuned to `--nucleus-diameter-um`. A Hessian test (`--min-blobness`) rejects edges such as the tissue surface.
+- **Measurement.** Each channel is measured in a sphere at 0.6 × the nuclear radius. Its local background is the 25th percentile of a shell at 1.5–2.5 × the radius, so neighbouring nuclei don't count. The contrast (sphere over background) cancels depth attenuation.
+- **Thresholds without controls.**
+  - Random tissue positions give an empirical null for each channel. A nucleus is provisionally positive when its contrast is k standard deviations above that background (k = 4 by default), with the background estimated from its lower side so dense markers don't inflate it, *and* at least `--min-fold` (default 1.5×) above it.
+  - A mixture fit and Otsu are reported as cross-checks, with warnings when they disagree.
+  - The automatic thresholds are provisional: negative nuclei often carry faint nonspecific signal, and nothing in the data alone says where "positive" starts. `calibrate` sets the thresholds from your blinded calls instead (with a cross-validated κ), and `agreement` on a second, independent blinded round gives the agreement to report.
+- **Outputs.**
+  - `cells.csv`: one row per candidate, with µm coordinates, per-channel intensity and contrast, and calls.
+  - `summary.json`: counts and % of EdU+ per class with 95% Wilson intervals, thresholds and warnings. The warnings cover possible bleed-through (marker signal rising with EdU in marker-negative cells) and depth drift (% positive changing with depth).
+  - `scores.png`: histograms with every threshold rule drawn.
+- **Before running.** Register the channels with [shifter](https://github.com/janfpl/shifter) first: at nucleus scale, a few microns of chromatic offset turns positive cells negative.
+- **Speed.** About 5 MB/s of reference channel per CPU core, with all channels measured: roughly 50 core-hours per terabyte of reference channel before empty blocks are skipped, and a quarter of that at `--level Data_2_2_1`. The measurement sphere should stay at least a voxel wide along each axis, which the tool checks.
 
 Detailed usage is described in the [documentation](https://napari-cellposesam.readthedocs.io/).
 
