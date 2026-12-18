@@ -28,6 +28,9 @@ dependencies = [
     "magicgui",
     "cellpose==4.*",
     "imagecodecs",
+    # Luxendo .lux.h5 volumes, read lazily
+    "h5py>=3.7",
+    "dask[array]",
     # Cell groups section (measure, classify, cluster, sessions)
     "numpy",
     "pandas",

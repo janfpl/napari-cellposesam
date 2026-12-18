@@ -12,6 +12,9 @@ Subcommands (run `python cellpose_pipeline.py <cmd> -h` for all options):
   evaluate             Score one or more models against held-out annotations (AP, precision, recall)
   segment              Batch-segment a folder of 2D images or 3D stacks (resumable)
   to-zarr              Convert a TIFF or HDF5 volume to a chunked zarr array (for segment-distributed)
+  make-mask            Tissue mask from a low-resolution copy of a volume, so segment-distributed skips background
+  cellfinder           Cell centroids (no masks) with BrainGlobe cellfinder: candidate detection + classification
+  segment-spots        3D segmentation only in boxes around bright spots (from make-mask --spots), for sparse cells
   segment-distributed  Blockwise segmentation of larger-than-memory zarr volumes
   quantify             Per-object measurements in physical units (works on TIFF masks or label zarrs)
 
@@ -836,8 +839,699 @@ def cmd_to_zarr(a):
 
 
 # --------------------------------------------------------------------------------------
+# make-mask
+# --------------------------------------------------------------------------------------
+def _h5_pyramid_level(h5, max_dim: int):
+    """The name of the smallest Data / Data_X_Y_Z dataset whose largest side is still >= max_dim."""
+    import re
+
+    levels = [n for n in h5 if re.fullmatch(r"Data(_\d+_\d+_\d+)?", n) and h5[n].ndim == 3]
+    if not levels:
+        return None
+    big_enough = [n for n in levels if max(h5[n].shape) >= max_dim]
+    pool = big_enough or levels
+    return min(pool, key=lambda n: (np.prod(h5[n].shape) if big_enough else -np.prod(h5[n].shape)))
+
+
+def _strided_read(arr, step: int) -> np.ndarray:
+    """Every `step`-th voxel of a 3D array, read a slab of planes at a time."""
+    if step <= 1:
+        return np.asarray(arr[:])
+    zs = range(0, arr.shape[0], step)
+    out = np.empty((len(zs), *(-(-n // step) for n in arr.shape[1:])), dtype=arr.dtype)
+    for i, z in enumerate(zs):
+        out[i] = np.asarray(arr[z, ::step, ::step])
+    return out
+
+
+def block_count(shape, blocksize, mask=None):
+    """The blocks segment-distributed processes for this volume and mask: (kept, total).
+
+    The same arithmetic as cellpose.contrib.distributed_segmentation.get_block_crops, which
+    checks each block's own region (without overlap) of the mask, scaled to the mask's grid.
+    """
+    shape, blocksize = np.array(shape), np.array(blocksize)
+    nblocks = np.ceil(shape / blocksize).astype(int)
+    total = int(np.prod(nblocks))
+    if mask is None:
+        return total, total
+    mask_blocksize = np.round(np.array(mask.shape) / shape * blocksize).astype(int)
+    kept = 0
+    for index in np.ndindex(*nblocks):
+        start = mask_blocksize * index
+        stop = np.minimum(mask.shape, start + mask_blocksize)
+        if np.any(mask[tuple(slice(a, b) for a, b in zip(start, stop))]):
+            kept += 1
+    return kept, total
+
+
+def tissue_mask(image: np.ndarray, sigma: float = 2.0, threshold="otsu", dilate: int = 2,
+                min_size: int = 100):
+    """Foreground of a low-resolution volume: smoothed, thresholded, cleaned up and grown.
+
+    Returns (mask, threshold value). `threshold` is otsu, triangle, li or a number in the
+    image's intensity units. The automatic ones work on log intensities, where tissue and
+    camera background separate better than in raw counts.
+    """
+    from scipy import ndimage as ndi
+    from skimage import filters, morphology
+
+    img = ndi.gaussian_filter(np.asarray(image, dtype=np.float32), sigma) if sigma > 0 else image.astype(np.float32)
+    if isinstance(threshold, str) and threshold in ("otsu", "triangle", "li"):
+        logimg = np.log1p(np.clip(img, 0, None))
+        fn = {"otsu": filters.threshold_otsu, "triangle": filters.threshold_triangle, "li": filters.threshold_li}
+        value = float(np.expm1(fn[threshold](logimg)))
+    else:
+        value = float(threshold)
+    mask = img > value
+    mask = ndi.binary_closing(mask, structure=ndi.generate_binary_structure(3, 1), iterations=2)
+    mask = morphology.remove_small_objects(mask, max_size=min_size) if "max_size" in inspect.signature(
+        morphology.remove_small_objects).parameters else morphology.remove_small_objects(mask, min_size=min_size)
+    # holes inside the tissue (ventricles, unstained nuclei) are still tissue, plane by plane and in 3D
+    mask = np.stack([ndi.binary_fill_holes(p) for p in mask])
+    mask = ndi.binary_fill_holes(mask)
+    if dilate > 0:  # a margin, so cells at the tissue edge stay inside the mask
+        mask = ndi.binary_dilation(mask, structure=ndi.generate_binary_structure(3, 1), iterations=dilate)
+    return mask, value
+
+
+def save_mask_qc(path: Path, image: np.ndarray, mask: np.ndarray, title: str = "") -> None:
+    """Maximum projections along Z, Y and X with the mask outlined, for checking the mask by eye."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5.5))
+    lo, hi = np.percentile(image, [1, 99.8])
+    for ax, axis, name in zip(axes, (0, 1, 2), ("Z projection (YX)", "Y projection (ZX)", "X projection (ZY)")):
+        ax.imshow(image.max(axis=axis), cmap="gray", vmin=lo, vmax=hi, aspect="auto", interpolation="nearest")
+        ax.contour(mask.max(axis=axis), levels=[0.5], colors="red", linewidths=1)
+        ax.set_title(name)
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def _spot_counts(arr, thresholds, pool, log_every: float = 0.1):
+    """Per pooled cell of a 3D volume: how many voxels exceed each threshold, the brightest voxel,
+    and a histogram of the whole volume's intensities.
+
+    Reads the full-resolution volume once, `pool[0]` planes at a time, so a small bright nucleus is
+    not averaged away as it is in a downsampled copy; every threshold comes from the same read.
+    """
+    pz, py, px = pool
+    Z, Y, X = arr.shape
+    grid = (-(-Z // pz), -(-Y // py), -(-X // px))
+    counts = {t: np.zeros(grid, np.uint32) for t in thresholds}
+    peak = np.zeros(grid, np.float32)
+    hist = np.zeros(65536, np.int64)
+    integer = np.issubdtype(arr.dtype, np.integer) and np.dtype(arr.dtype).itemsize <= 2
+    next_log = log_every
+    t0 = time.time()
+    for i, z0 in enumerate(range(0, Z, pz)):
+        slab = np.asarray(arr[z0:z0 + pz])
+        if integer:
+            hist += np.bincount(slab.ravel().astype(np.int64) - (0 if slab.min() >= 0 else int(slab.min())),
+                                minlength=65536)[:65536]
+        padded = np.zeros((pz, grid[1] * py, grid[2] * px), slab.dtype)
+        padded[:slab.shape[0], :Y, :X] = slab
+        blocks = padded.reshape(pz, grid[1], py, grid[2], px)
+        for t in thresholds:
+            counts[t][i] = (blocks > t).sum(axis=(0, 2, 4))
+        peak[i] = blocks.max(axis=(0, 2, 4))
+        if (i + 1) / grid[0] >= next_log:
+            done = (i + 1) / grid[0]
+            log.info("read %d%% of the planes, %s left", round(100 * done), _duration((time.time() - t0) / done * (1 - done)))
+            next_log += log_every
+    return counts, peak, (hist if integer else None)
+
+
+def _percentiles_from_hist(hist, qs):
+    cdf = np.cumsum(hist) / max(hist.sum(), 1)
+    return [int(np.searchsorted(cdf, q / 100)) for q in qs]
+
+
+def make_spot_mask(a, src: Path):
+    """make-mask --spots: where the bright cells are, on a grid of pooled voxels; one mask per threshold."""
+    from scipy import ndimage as ndi
+    import tifffile
+
+    thresholds = sorted(set(a.spots))
+    with contextlib.ExitStack() as stack:
+        if src.suffix.lower() in (".h5", ".hdf5"):
+            # full resolution by default: a pyramid level averages small bright nuclei into the tissue
+            arr, _ = _open_lazy(src, a.h5_dataset or "Data", stack)
+        else:
+            arr = open_array(src)
+        if arr.ndim != 3:
+            raise SystemExit(f"make-mask expects a single-channel ZYX volume, got shape {arr.shape}")
+        full_shape = tuple(arr.shape)
+        pool = tuple(a.pool)
+        log.info("spot masks of %s %s: voxels above %s, pooled %s", src.name, full_shape,
+                 ", ".join(f"{t:g}" for t in thresholds), pool)
+        counts, peak, hist = _spot_counts(arr, thresholds, pool)
+
+    qs = (50, 90, 99, 99.9, 99.99, 99.999)
+    if hist is not None:
+        log.info("intensity percentiles of the whole volume: %s",
+                 ", ".join(f"{q:g}%: {v}" for q, v in zip(qs, _percentiles_from_hist(hist, qs))))
+    # the brightest voxel of each pooled cell: where the bright cells sit is plain in its upper percentiles
+    pk = np.percentile(peak, (50, 90, 99, 99.9))
+    log.info("brightest voxel per pooled cell, percentiles 50/90/99/99.9%%: %.0f / %.0f / %.0f / %.0f", *pk)
+
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    dilate = 1 if a.dilate is None else a.dilate
+    results = []
+    for t in thresholds:
+        mask = counts[t] >= a.min_voxels  # a few hot pixels are not a cell
+        n_spots = int(ndi.label(mask, structure=np.ones((3, 3, 3)))[1])
+        if dilate > 0:
+            mask = ndi.binary_dilation(mask, structure=ndi.generate_binary_structure(3, 1), iterations=dilate)
+        frac = float(mask.mean())
+        path = out if len(thresholds) == 1 else out.with_name(f"{out.stem}_{t:g}{out.suffix}")
+        tifffile.imwrite(path, mask.astype(np.uint8) * 255, compression="zlib")
+        save_mask_qc(path.with_name(path.stem + "_qc.png"), peak, mask,
+                     f"{src.name}: voxels above {t:g}, {n_spots} spots, {100 * frac:.2f}% of the volume "
+                     "(image: brightest voxel per pooled cell)")
+        results.append({"threshold": t, "mask": str(path), "n_spots": n_spots, "mask_fraction": frac})
+    log.info("threshold -> bright spots (mask voxels with >= %d voxels above it):", a.min_voxels)
+    for r in results:
+        log.info("  %8g -> %7d spots, %.2f%% of the volume   %s", r["threshold"], r["n_spots"],
+                 100 * r["mask_fraction"], Path(r["mask"]).name)
+    log.info("A good threshold sits on a plateau: the spot count changes little between neighbouring thresholds, "
+             "because it is above the tissue and below the cells. Check its _qc.png, then run segment-spots "
+             "--spot-mask <that mask> --dry-run")
+    write_json(out.with_name(out.stem + "_params.json"), {
+        **params(a), "mode": "spots", "mask_shape": counts[thresholds[0]].shape, "full_shape": full_shape,
+        "results": results, "env": environment_info(),
+        "percentiles": dict(zip(map(str, qs), _percentiles_from_hist(hist, qs))) if hist is not None else None})
+
+
+def cmd_make_mask(a):
+    require(a, "input", "out")
+    src = Path(a.input)
+    if a.spots is not None:
+        return make_spot_mask(a, src)
+    if a.dilate is None:
+        a.dilate = 2
+    full_shape = None
+    if src.suffix.lower() in (".h5", ".hdf5"):
+        try:
+            import hdf5plugin  # noqa: F401  (registers compression filters if installed)
+        except ImportError:
+            pass
+        import h5py
+
+        with h5py.File(src, "r") as h5:
+            name = a.h5_dataset or _h5_pyramid_level(h5, a.max_size)
+            if name is None:
+                raise SystemExit(f"no Data / Data_X_Y_Z dataset in {src}; pass --h5-dataset")
+            if "Data" in h5:
+                full_shape = tuple(h5["Data"].shape)
+            arr = h5[name]
+            step = max(1, int(np.ceil(max(arr.shape) / a.max_size)))
+            log.info("reading %s %s every %d voxel(s) of %s", name, arr.shape, step, src.name)
+            image = _strided_read(arr, step)
+    else:
+        arr = open_array(src)
+        if arr.ndim != 3:
+            raise SystemExit(f"make-mask expects a single-channel ZYX volume, got shape {arr.shape}")
+        full_shape = tuple(arr.shape)
+        step = max(1, int(np.ceil(max(arr.shape) / a.max_size)))
+        log.info("reading %s %s every %d voxel(s)", src.name, arr.shape, step)
+        image = _strided_read(arr, step)
+    if a.reference:
+        full_shape = tuple(open_array(Path(a.reference)).shape)
+    full_shape = full_shape or image.shape
+
+    threshold = a.threshold
+    try:
+        threshold = float(threshold)
+    except ValueError:
+        if threshold not in ("otsu", "triangle", "li"):
+            raise SystemExit("--threshold must be otsu, triangle, li or a number")
+    p = np.percentile(image, [1, 50, 99])
+    log.info("mask grid %s for a volume of %s; intensity 1st/50th/99th percentile %.0f / %.0f / %.0f",
+             image.shape, full_shape, *p)
+    mask, value = tissue_mask(image, sigma=a.sigma, threshold=threshold, dilate=a.dilate, min_size=a.min_size)
+    frac = float(mask.mean())
+    log.info("threshold %.1f (%s): %.1f%% of the volume is tissue", value, a.threshold, 100 * frac)
+
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    import tifffile
+
+    tifffile.imwrite(out, mask.astype(np.uint8) * 255, compression="zlib")
+    qc = out.with_name(out.stem + "_qc.png")
+    save_mask_qc(qc, image, mask, f"{src.name}: threshold {value:.0f} ({a.threshold}), {100 * frac:.1f}% tissue")
+    napari_scale = tuple(round(f / m, 4) for f, m in zip(full_shape, mask.shape))
+    blocks = {}
+    for b in a.blocksize:
+        kept, total = block_count(full_shape, (b, b, b), mask)
+        blocks[str(b)] = {"kept": kept, "total": total}
+        log.info("--blocksize %d %d %d: %d of %d blocks contain tissue (%.0f%% of the blocks skipped)",
+                 b, b, b, kept, total, 100 * (1 - kept / total))
+    write_json(out.with_name(out.stem + "_params.json"), {
+        **params(a), "mask_shape": mask.shape, "full_shape": full_shape, "threshold_value": value,
+        "tissue_fraction": frac, "blocks": blocks, "napari_scale": napari_scale, "env": environment_info()})
+    log.info("wrote %s and %s", out, qc.name)
+    log.info("to overlay it in napari on the full-resolution layer, add it with scale=%s (times that layer's scale)",
+             napari_scale)
+
+
+# --------------------------------------------------------------------------------------
+# cellfinder (BrainGlobe): centroids instead of masks
+# --------------------------------------------------------------------------------------
+def _luxendo_voxel_size(h5):
+    """(z, y, x) voxel size in um from a Luxendo file's metadata dataset, or None."""
+    if "metadata" not in h5:
+        return None
+    try:
+        raw = h5["metadata"][()]
+        if isinstance(raw, np.ndarray):
+            raw = raw.ravel()[0]
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        voxel = json.loads(raw).get("processingInformation", {}).get("voxel_size_um", {})
+        x = float(voxel.get("width", 0))
+        y = float(voxel.get("height", x) or x)
+        z = float(voxel.get("depth", 0))
+        return (z, y, x) if min(x, y, z) > 0 else None
+    except Exception:
+        return None
+
+
+def _open_lazy(path: Path, h5_dataset: str | None, stack: contextlib.ExitStack):
+    """A 3D volume as a lazy dask array, and its voxel size in um if the file records one."""
+    import dask.array as da
+
+    if path.suffix.lower() in (".h5", ".hdf5"):
+        try:
+            import hdf5plugin  # noqa: F401  (registers compression filters if installed)
+        except ImportError:
+            pass
+        import h5py
+
+        h5 = stack.enter_context(h5py.File(path, "r"))
+        name = h5_dataset or "Data"
+        if name not in h5:
+            raise SystemExit(f"{path.name} has no dataset {name}; pass --h5-dataset")
+        ds = h5[name]
+        chunks = ds.chunks or (min(32, ds.shape[0]), *ds.shape[1:])
+        return da.from_array(ds, chunks=chunks), _luxendo_voxel_size(h5)
+    arr = open_array(path)
+    if hasattr(arr, "chunks") and not isinstance(arr, np.ndarray):  # zarr
+        return da.from_zarr(arr), None
+    return da.from_array(arr, chunks=(min(32, arr.shape[0]), *arr.shape[1:])), None
+
+
+def _cell_type_name(cell, classified: bool) -> str:
+    from brainglobe_utils.cells.cells import Cell
+
+    if cell.type == Cell.CELL:
+        return "cell"
+    if cell.type == Cell.ARTIFACT:
+        return "artifact"
+    return "non_cell" if classified else "candidate"
+
+
+def cmd_cellfinder(a):
+    require(a, "signal", "out")
+    try:
+        import cellfinder  # noqa: F401  (sets keras' backend to torch; must come before keras)
+        from brainglobe_utils.cells.cells import Cell
+        from brainglobe_utils.IO.cells import save_cells
+        from cellfinder.core.main import main as cellfinder_run
+    except ImportError as e:
+        raise SystemExit(f"cellfinder is not installed ({e}). Run: pip install cellfinder")
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        signal, voxel = _open_lazy(Path(a.signal), a.h5_dataset, stack)
+        if signal.ndim != 3:
+            raise SystemExit(f"cellfinder needs a single-channel ZYX volume, got shape {signal.shape}")
+        background = None
+        if a.background:
+            background, _ = _open_lazy(Path(a.background), a.h5_dataset, stack)
+            if background.shape != signal.shape:
+                raise SystemExit(f"background {background.shape} and signal {signal.shape} differ in shape")
+        if a.voxel_size:
+            voxel = tuple(a.voxel_size)
+        if not voxel or len(voxel) != 3:
+            raise SystemExit("pass --voxel-size Z Y X in um (only .lux.h5 files record it)")
+        full_shape = signal.shape
+
+        # an ROI for test runs: the coordinates written out stay those of the full volume
+        offset = np.zeros(3, int)
+        if a.roi:
+            z0, z1, y0, y1, x0, x1 = a.roi
+            roi = (slice(z0, z1), slice(y0, y1), slice(x0, x1))
+            signal = signal[roi]
+            background = background[roi] if background is not None else None
+            offset = np.array([z0, y0, x0])
+        log.info("cellfinder on %s %s (of %s), voxel size %s um, %s", Path(a.signal).name, signal.shape,
+                 full_shape, voxel, "signal + background" if background is not None else "signal only")
+
+        common = dict(signal_array=signal, background_array=background, voxel_sizes=voxel,
+                      n_free_cpus=a.n_free_cpus, torch_device=a.device)
+        detect_kwargs = dict(soma_diameter=a.soma_diameter, ball_xy_size=a.ball_xy_size,
+                             ball_z_size=a.ball_z_size, ball_overlap_fraction=a.ball_overlap_fraction,
+                             log_sigma_size=a.log_sigma_size, n_sds_above_mean_thresh=a.threshold,
+                             soma_spread_factor=a.soma_spread_factor, max_cluster_size=a.max_cluster_size)
+        if a.tile_threshold:  # a second condition: also above the mean of the surrounding tile
+            detect_kwargs.update(n_sds_above_mean_tiled_thresh=a.tile_threshold,
+                                 tiled_thresh_tile_size=a.tile_size)
+        if a.detection_batch_size:
+            detect_kwargs["detection_batch_size"] = a.detection_batch_size
+
+        # 1. candidates (cellfinder draws its own progress bars)
+        t0 = time.time()
+        candidates = cellfinder_run(**common, **detect_kwargs, skip_classification=True)
+        log.info("detection: %d candidates in %s", len(candidates), _duration(time.time() - t0))
+
+        # 2. only those inside the tissue mask
+        if a.mask:
+            mask = np.asarray(open_array(Path(a.mask))) > 0
+            ratio = np.array(mask.shape) / np.array(full_shape)
+            pos = np.array([[c.z, c.y, c.x] for c in candidates], dtype=float).reshape(-1, 3) + offset
+            idx = np.clip((pos * ratio).astype(int), 0, np.array(mask.shape) - 1)
+            inside = mask[tuple(idx.T)] if len(idx) else np.zeros(0, bool)
+            log.info("tissue mask: kept %d of %d candidates", int(inside.sum()), len(candidates))
+            candidates = [c for c, keep in zip(candidates, inside) if keep]
+
+        # 3. cell or not
+        classified = not a.detect_only and len(candidates) > 0
+        cells = candidates
+        if classified:
+            t1 = time.time()
+            classify_kwargs = dict(trained_model=a.trained_model, classification_batch_size=a.batch_size,
+                                   network_voxel_sizes=tuple(a.network_voxel_size),
+                                   normalize_channels=a.normalize)
+            if a.model:
+                classify_kwargs["model"] = a.model
+            # cellfinder downloads its default weights unless it is given weights: a retrained model
+            # stands in for them, so classification also runs on a machine without internet access
+            if a.model_weights or a.trained_model:
+                classify_kwargs["model_weights"] = a.model_weights or a.trained_model
+            cells = cellfinder_run(**common, **classify_kwargs, skip_detection=True, detected_cells=candidates,
+                                   detect_finished_callback=lambda _points: None)
+            n_cells = sum(c.type == Cell.CELL for c in cells)
+            log.info("classification: %d of %d candidates are cells, in %s", n_cells, len(cells),
+                     _duration(time.time() - t1))
+            if len(cells) < len(candidates):
+                # cellfinder classifies a cube around each candidate (50 x 50 x 20 voxels of the network's
+                # voxel size), and skips candidates too near the edge for it to fit
+                log.warning("%d of %d candidates were too close to the edge of the %s for cellfinder's "
+                            "classification cube and were dropped", len(candidates) - len(cells), len(candidates),
+                            "ROI" if a.roi else "volume")
+
+    # coordinates of the full volume, in pixels and um
+    rows = []
+    for c in cells:
+        z, y, x = np.array([c.z, c.y, c.x], dtype=float) + offset
+        rows.append({"z_px": round(z, 2), "y_px": round(y, 2), "x_px": round(x, 2),
+                     "z_um": round(z * voxel[0], 3), "y_um": round(y * voxel[1], 3), "x_um": round(x * voxel[2], 3),
+                     "type": _cell_type_name(c, classified)})
+    write_csv(out / "cellfinder_cells.csv", rows)
+    # napari reads this as a points layer, in um: it lines up with a layer scaled in um (e.g. a .lux.h5 layer)
+    keep = [r for r in rows if r["type"] in ("cell", "candidate")]
+    write_csv(out / "cellfinder_points_um.csv",
+              [{"index": i, "axis-0": r["z_um"], "axis-1": r["y_um"], "axis-2": r["x_um"]} for i, r in enumerate(keep)])
+    shifted = [Cell([c.x + offset[2], c.y + offset[1], c.z + offset[0]], c.type) for c in cells]
+    save_cells(shifted, str(out / "cellfinder_cells.xml"))  # brainglobe's format, e.g. for brainglobe-napari-io
+    write_json(out / "cellfinder_params.json", {
+        **params(a), "voxel_size_um": voxel, "full_shape": full_shape, "roi_offset": offset.tolist(),
+        "n_candidates_written": len(cells), "n_cells": sum(r["type"] == "cell" for r in rows), "env": environment_info()})
+    log.info("wrote %d %s to %s", len(keep), "cells" if classified else "candidates", out / "cellfinder_cells.csv")
+
+
+# --------------------------------------------------------------------------------------
+# segment-spots: 3D segmentation in boxes around bright spots
+# --------------------------------------------------------------------------------------
+def _tiles_3d(shape, anisotropy: float, rescale: float = 1.0, bsize: int = 256) -> int:
+    """Rough number of network tiles cellpose's 3D run makes for a ZYX box (all three passes)."""
+    def n(length):
+        return 1 if length <= bsize else math.ceil(1.2 * length / bsize)
+
+    z = max(1, int(shape[0] * (anisotropy or 1) * rescale))
+    y, x = max(1, int(shape[1] * rescale)), max(1, int(shape[2] * rescale))
+    return z * n(y) * n(x) + x * n(z) * n(y) + y * n(z) * n(x)
+
+
+def distributed_tiles(shape, blocksize, overlap, anisotropy, rescale=1.0, mask=None) -> int:
+    """Rough network tiles of segment-distributed: every block, read with its overlap on each side."""
+    shape, blocksize = np.array(shape), np.array(blocksize)
+    nblocks = np.ceil(shape / blocksize).astype(int)
+    if mask is not None:
+        mask_blocksize = np.round(np.array(mask.shape) / shape * blocksize).astype(int)
+    total = 0
+    for index in np.ndindex(*nblocks):
+        if mask is not None:
+            m0 = mask_blocksize * index
+            if not np.any(mask[tuple(slice(a, b) for a, b in zip(m0, np.minimum(mask.shape, m0 + mask_blocksize)))]):
+                continue
+        start = np.maximum(0, blocksize * index - overlap)
+        stop = np.minimum(shape, blocksize * index + blocksize + overlap)
+        total += _tiles_3d(stop - start, anisotropy, rescale)
+    return total
+
+
+def spot_boxes(mask, full_shape, margin, merge, max_box):
+    """Boxes of the full volume to segment around the spots: [(core, padded)] of slice tuples.
+
+    A core is the bounding box of one group of spots (spots closer than `merge` form one group),
+    cut into pieces of at most `max_box`; the padded box adds `margin` voxels of context on every
+    side. A cell belongs to a box when its centroid lies in the core. Padded boxes, and the cores of
+    neighbouring groups, may overlap: segment-spots skips a cell another box has already written.
+    """
+    from scipy import ndimage as ndi
+
+    full_shape = np.array(full_shape)
+    f = full_shape / np.array(mask.shape)  # full voxels per mask voxel
+    m = mask
+    for axis, g in enumerate(np.ceil(np.array(merge) / 2 / f).astype(int)):
+        if g > 0:  # spots this close are segmented together, which costs less than two padded boxes
+            m = ndi.maximum_filter1d(m.astype(np.uint8), size=2 * g + 1, axis=axis) > 0
+    lab, _ = ndi.label(m, structure=np.ones((3, 3, 3)))
+    out = []
+    for b in ndi.find_objects(lab):
+        start = np.floor(np.array([s.start for s in b]) * f).astype(int)
+        stop = np.minimum(full_shape, np.ceil(np.array([s.stop for s in b]) * f).astype(int))
+        n_split = np.ceil((stop - start) / np.array(max_box)).astype(int)
+        edges = [np.linspace(a, c, k + 1).round().astype(int) for a, c, k in zip(start, stop, n_split)]
+        for idx in np.ndindex(*n_split):
+            c0 = np.array([e[i] for e, i in zip(edges, idx)])
+            c1 = np.array([e[i + 1] for e, i in zip(edges, idx)])
+            p0 = np.maximum(0, c0 - np.array(margin))
+            p1 = np.minimum(full_shape, c1 + np.array(margin))
+            out.append((tuple(slice(int(a), int(c)) for a, c in zip(c0, c1)),
+                        tuple(slice(int(a), int(c)) for a, c in zip(p0, p1))))
+    return out
+
+
+def cmd_segment_spots(a):
+    require(a, "input", "spot_mask", "out")
+    import tifffile
+    from scipy import ndimage as ndi
+
+    anis = a.anisotropy or 1.0
+    diameter = a.diameter
+    margin_xy = a.margin if a.margin is not None else int(round(2 * diameter))
+    margin = (math.ceil(margin_xy / anis), margin_xy, margin_xy)
+    merge = (math.ceil(a.merge_distance / anis), a.merge_distance, a.merge_distance)
+    with contextlib.ExitStack() as stack:
+        if Path(a.input).suffix.lower() in (".h5", ".hdf5"):
+            arr, _ = _open_lazy(Path(a.input), a.h5_dataset, stack)
+        else:
+            arr = open_array(Path(a.input))
+        if arr.ndim != 3:
+            raise SystemExit(f"segment-spots expects a single-channel ZYX volume, got shape {arr.shape}")
+        full_shape = tuple(arr.shape)
+        mask = tifffile.imread(a.spot_mask) > 0
+        boxes = spot_boxes(mask, full_shape, margin, merge, tuple(a.max_box))
+        if not boxes:
+            raise SystemExit("the spot mask is empty: lower make-mask --spots")
+
+        rescale = 30.0 / diameter if diameter else 1.0
+        work = [_tiles_3d([s.stop - s.start for s in padded], anis, rescale) for _, padded in boxes]
+        voxels = sum(np.prod([s.stop - s.start for s in padded]) for _, padded in boxes)
+        blocks = distributed_tiles(full_shape, (512, 512, 512), int(round(2 * diameter)), anis, rescale)
+        log.info("%d boxes, with their margins %.1f%% of the volume's voxels: about %d network tiles, against "
+                 "%d for segment-distributed with 512 blocks and no mask (%.2fx its work, so about %.1fx %s)",
+                 len(boxes), 100 * voxels / np.prod(full_shape), sum(work), blocks, sum(work) / blocks,
+                 max(blocks, 1) / max(sum(work), 1) if sum(work) <= blocks else sum(work) / max(blocks, 1),
+                 "faster" if sum(work) <= blocks else "SLOWER: use segment-distributed (with a tissue mask)")
+        if a.dry_run:
+            return
+
+        import zarr
+
+        out = Path(a.out)
+        state_path = out.with_name(out.stem + "_spots_state.json")
+        key = {"input": str(Path(a.input).resolve()), "spot_mask": str(Path(a.spot_mask).resolve()),
+               "shape": list(full_shape), "n_boxes": len(boxes), "margin": list(margin), "max_box": list(a.max_box),
+               "model": a.model, "diameter": diameter, "anisotropy": a.anisotropy}
+        state = None
+        if state_path.exists() and out.exists() and not a.overwrite:
+            state = json.loads(state_path.read_text())
+            if state.get("key") != key:
+                raise SystemExit(f"{out} was made with other settings or inputs; pass --overwrite to start again")
+            log.info("resuming: %d of %d boxes are done", len(state["done"]), len(boxes))
+        if state is None:
+            labels = zarr.open(str(out), mode="w", shape=full_shape, chunks=(64, 256, 256), dtype=np.uint32,
+                               fill_value=0)
+            state = {"key": key, "done": [], "next_label": 1, "cells": 0}
+        else:
+            labels = zarr.open(str(out), mode="r+")
+        done = set(state["done"])
+
+        model = load_model(a.model, a.cpu)
+        eval_kwargs = {"diameter": diameter, "do_3D": True, "z_axis": 0, "anisotropy": a.anisotropy,
+                       "min_size": a.min_size, "cellprob_threshold": a.cellprob_threshold,
+                       "flow3D_smooth": flow_smooth_arg(a.flow3d_smooth), "batch_size": a.batch_size,
+                       "normalize": ({"lowhigh": [float(v) for v in a.norm_range]} if a.norm_range else True)}
+        total_work = sum(w for i, w in enumerate(work) if i not in done)
+        work_done, t0 = 0, time.time()
+        for i, (core, padded) in enumerate(boxes):
+            if i in done:
+                continue
+            img = np.asarray(arr[padded])
+            masks = np.asarray(model.eval(img, **eval_kwargs)[0])
+            ids = np.arange(1, int(masks.max()) + 1)
+            kept = 0
+            if len(ids):
+                centres = np.array(ndi.center_of_mass(np.ones_like(masks, np.uint8), masks, ids)).reshape(-1, 3)
+                centres += [s.start for s in padded]
+                keep = np.all([(centres[:, k] >= core[k].start) & (centres[:, k] < core[k].stop)
+                               for k in range(3)], axis=0)
+                if a.keep_bright is not None:  # only cells with a bright voxel: the spots, not dim tissue
+                    keep &= np.asarray(ndi.maximum(img, masks, ids)) >= a.keep_bright
+                region = labels[padded]
+                if keep.any() and region.any():  # cells an overlapping box has already written
+                    sizes = np.asarray(ndi.sum(np.ones_like(masks, np.uint8), masks, ids))
+                    taken = np.asarray(ndi.sum(region > 0, masks, ids))
+                    keep &= taken < 0.3 * sizes
+                kept = int(keep.sum())
+                if kept:
+                    remap = np.zeros(int(masks.max()) + 1, np.uint32)
+                    remap[ids[keep]] = np.arange(state["next_label"], state["next_label"] + kept, dtype=np.uint32)
+                    new = remap[masks]
+                    write = (new > 0) & (region == 0)  # a cell already written by a neighbouring box stays
+                    region[write] = new[write]
+                    labels[padded] = region
+                    state["next_label"] += kept
+            state["cells"] += kept
+            state["done"].append(i)
+            state_path.write_text(json.dumps(state))
+            work_done += work[i]
+            elapsed = time.time() - t0
+            log.info("box %d/%d %s: %d cells (%d in all), %s elapsed, ~%s left", len(state["done"]), len(boxes),
+                     "x".join(str(s.stop - s.start) for s in padded), kept, state["cells"], _duration(elapsed),
+                     _duration(elapsed / work_done * (total_work - work_done)) if work_done else "?")
+    write_json(out.with_name(out.stem + "_params.json"), {
+        **params(a), "n_boxes": len(boxes), "n_cells": state["cells"], "eval_kwargs": {
+            k: v for k, v in eval_kwargs.items() if k != "flow3D_smooth"}, "env": environment_info()})
+    log.info("segmented %d cells in %d boxes -> %s", state["cells"], len(boxes), out)
+
+
+# --------------------------------------------------------------------------------------
 # segment-distributed
 # --------------------------------------------------------------------------------------
+def _release_cellpose_log(image, crop=None):
+    """A preprocessing step, run in the worker just before each block's cellpose.io.logger_setup.
+
+    logger_setup drops the previous block's log handlers without closing them, then deletes
+    ~/.cellpose/run.log; on Windows a file still open cannot be deleted, so every block after
+    the first failed with "PermissionError: [WinError 32] ... being used by another process".
+    """
+    cp_log = logging.getLogger("cellpose")
+    for handler in list(cp_log.handlers):
+        handler.close()
+        cp_log.removeHandler(handler)
+    return image
+
+
+def _block_states(dask_scheduler):
+    """Run on the dask scheduler: how many process_block tasks are in each state."""
+    counts = {}
+    for ts in dask_scheduler.tasks.values():
+        if str(ts.key).startswith("process_block"):
+            counts[ts.state] = counts.get(ts.state, 0) + 1
+    return counts
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(seconds)
+    h, m = seconds // 3600, seconds % 3600 // 60
+    return f"{h} h {m:02d} min" if h else f"{m} min {seconds % 60:02d} s"
+
+
+class BlockProgress:
+    """Logs how many blocks segment-distributed has finished, with time left, while it runs.
+
+    One line whenever a block finishes, and at least every `heartbeat` seconds, so it reads
+    well between the workers' own output: progress bars redrawn in place would be torn by it.
+    """
+
+    def __init__(self, client, n_blocks: int, poll: float = 5.0, heartbeat: float = 300.0):
+        self.client, self.n_blocks, self.poll, self.heartbeat = client, n_blocks, poll, heartbeat
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._finished = False
+
+    @staticmethod
+    def _quiet(record) -> bool:
+        # the scheduler logs every poll ("Run out-of-band function '_block_states'")
+        return "_block_states" not in record.getMessage()
+
+    def __enter__(self):
+        self.t0 = time.time()
+        logging.getLogger("distributed.scheduler").addFilter(self._quiet)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=10)
+        logging.getLogger("distributed.scheduler").removeFilter(self._quiet)
+        if exc[0] is None and not self._finished:  # the run ended between two polls
+            log.info("progress %s", self.line(self.n_blocks, 0, time.time() - self.t0))
+        return False
+
+    def line(self, done: int, failed: int, elapsed: float) -> str:
+        width = 30
+        filled = int(width * done / self.n_blocks) if self.n_blocks else width
+        text = (f"[{'#' * filled}{'.' * (width - filled)}] {done}/{self.n_blocks} blocks "
+                f"({100 * done / max(self.n_blocks, 1):.1f}%), {_duration(elapsed)} elapsed")
+        if 0 < done < self.n_blocks:
+            text += f", ~{_duration(elapsed / done * (self.n_blocks - done))} left"
+        if failed:
+            text += f", {failed} FAILED"
+        return text
+
+    def _run(self):
+        last_done, last_print = -1, 0.0
+        while not self._stop.wait(self.poll):
+            try:
+                states = self.client.run_on_scheduler(_block_states)
+            except Exception:  # the cluster is closing
+                return
+            done, failed = states.get("memory", 0), states.get("erred", 0)
+            now = time.time()
+            if done != last_done or now - last_print >= self.heartbeat:
+                log.info("progress %s", self.line(done, failed, now - self.t0))
+                last_done, last_print = done, now
+            if done >= self.n_blocks:
+                self._finished = True
+                log.info("all blocks segmented; merging cells across block edges and writing the labels")
+                return
+
+
 def cmd_segment_distributed(a):
     require(a, "model", "out")
     import zarr
@@ -859,7 +1553,13 @@ def cmd_segment_distributed(a):
     validate_model(a.model)
     use_gpu = (not a.cpu) and gpu_available()
     model_kwargs = {"gpu": use_gpu, "pretrained_model": a.model, "use_bfloat16": use_bf16(use_gpu)}
-    eval_kwargs = {"diameter": a.diameter, "do_3D": True, "z_axis": 0, "anisotropy": a.anisotropy,
+    # cellpose's distributed module slices the zarr with offsets of 2 x diameter, which must be
+    # whole numbers: a float diameter (30.0 from the command line) fails every block with
+    # "slice indices must be integers"
+    diameter = int(round(a.diameter))
+    if diameter != a.diameter:
+        log.info("rounding --diameter %g to %d for blockwise segmentation", a.diameter, diameter)
+    eval_kwargs = {"diameter": diameter, "do_3D": True, "z_axis": 0, "anisotropy": a.anisotropy,
                    "min_size": a.min_size, "cellprob_threshold": a.cellprob_threshold,
                    "flow3D_smooth": flow_smooth_arg(a.flow3d_smooth), "normalize": normalize_arg(a),
                    "batch_size": a.batch_size}
@@ -871,14 +1571,15 @@ def cmd_segment_distributed(a):
     if a.test_block:
         import tifffile
 
-        overlap = int(a.diameter * 2)
+        overlap = diameter * 2
         starts = [max(0, s // 2 - b // 2) for s, b in zip(arr.shape, blocksize)]
         crop = tuple(slice(max(0, s - overlap), min(n, s + b + overlap))
                      for s, b, n in zip(starts, blocksize, arr.shape))
         log.info("test block at %s (overlap %d)", crop, overlap)
         segments, boxes, box_ids = process_block(
             block_index=(0, 0, 0), crop=crop, input_zarr=arr, model_kwargs=model_kwargs,
-            eval_kwargs=eval_kwargs, blocksize=blocksize, overlap=overlap, output_zarr=None, test_mode=True)
+            eval_kwargs=eval_kwargs, blocksize=blocksize, overlap=overlap, output_zarr=None, test_mode=True,
+            preprocessing_steps=[(_release_cellpose_log, {})])
         tifffile.imwrite(meta_dir / "test_block_image.tif", np.asarray(arr[crop]))
         save_labels_tif(meta_dir / "test_block_masks.tif", segments)
         log.info("test block: %d objects -> %s", int(np.asarray(segments).max()), meta_dir)
@@ -889,13 +1590,17 @@ def cmd_segment_distributed(a):
         mask = np.asarray(open_array(Path(a.mask))) > 0
     from cellpose.contrib.distributed_segmentation import get_block_crops
 
-    n_blocks = len(get_block_crops(arr.shape, blocksize, int(a.diameter * 2), mask)[0])
+    n_blocks = len(get_block_crops(arr.shape, blocksize, diameter * 2, mask)[0])
     if n_blocks < 2:
         # cellpose 4.2's block-merging step fails when there is nothing to merge
         raise SystemExit(f"only {n_blocks} block to process with --blocksize {a.blocksize}"
                          f"{' and this mask' if mask is not None else ''}; use `segment` for a volume this size, "
                          "or a smaller --blocksize")
-    log.info("%d blocks to process", n_blocks)
+    if mask is not None:
+        total = block_count(arr.shape, blocksize)[1]
+        log.info("%d blocks to process: the mask skips %d of %d blocks as background", n_blocks, total - n_blocks, total)
+    else:
+        log.info("%d blocks to process", n_blocks)
     cluster_kwargs = {"n_workers": a.n_workers, "ncpus": a.ncpus, "memory_limit": a.memory_limit,
                       "threads_per_worker": 1}
     if a.cluster_kwargs:
@@ -903,11 +1608,21 @@ def cmd_segment_distributed(a):
     write_json(meta_dir / "distributed_params.json", {
         **params(a), "model_kwargs": model_kwargs, "eval_kwargs": eval_kwargs,
         "cluster_kwargs": cluster_kwargs, "input_shape": arr.shape, "env": environment_info()})
+    if a.temp_dir:
+        # cellpose makes its temporary folder inside this one, which must already exist
+        Path(a.temp_dir).mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    segments, boxes = distributed_eval(
-        input_zarr=arr, blocksize=blocksize, write_path=str(out), mask=mask,
-        model_kwargs=model_kwargs, eval_kwargs=eval_kwargs, cluster_kwargs=cluster_kwargs,
-        temporary_directory=a.temp_dir)
+    run_kwargs = dict(input_zarr=arr, blocksize=blocksize, write_path=str(out), mask=mask,
+                      model_kwargs=model_kwargs, eval_kwargs=eval_kwargs, temporary_directory=a.temp_dir,
+                      preprocessing_steps=[(_release_cellpose_log, {})])
+    if a.cluster_kwargs:  # e.g. an LSF cluster, which cellpose builds itself
+        segments, boxes = distributed_eval(cluster_kwargs=cluster_kwargs, **run_kwargs)
+    else:
+        from cellpose.contrib.distributed_segmentation import myLocalCluster
+
+        # built here, not by cellpose, so the progress can ask its scheduler how far it is
+        with myLocalCluster(**cluster_kwargs) as cluster, BlockProgress(cluster.client, n_blocks):
+            segments, boxes = distributed_eval(cluster=cluster, **run_kwargs)
     rows = [{"order": i, "z0": b[0].start, "z1": b[0].stop, "y0": b[1].start, "y1": b[1].stop,
              "x0": b[2].start, "x1": b[2].stop} for i, b in enumerate(boxes)]
     write_csv(meta_dir / "bounding_boxes.csv", rows)
@@ -1217,6 +1932,107 @@ def build_parser():
     p.add_argument("--chunks", type=int, nargs="+", default=[256, 256, 256])
     p.set_defaults(func=cmd_to_zarr)
     subs["to-zarr"] = p
+
+    p = sub.add_parser("make-mask", parents=[common], help="tissue mask so segment-distributed skips background")
+    p.add_argument("--input", help="the volume: .lux.h5/.h5 (a pyramid level is picked), zarr or TIFF")
+    p.add_argument("--h5-dataset", help="HDF5 dataset to read (default: the smallest pyramid level "
+                                        "with a side of at least --max-size)")
+    p.add_argument("--out", help="mask TIFF to write; a _qc.png and _params.json go beside it")
+    p.add_argument("--max-size", type=int, default=256,
+                   help="largest side of the mask grid; bigger inputs are read every Nth voxel. Default: %(default)s")
+    p.add_argument("--threshold", default="otsu",
+                   help="otsu, triangle, li, or an intensity (raw units). Default: %(default)s")
+    p.add_argument("--sigma", type=float, default=2.0, help="Gaussian smoothing in mask voxels. Default: %(default)s")
+    p.add_argument("--dilate", type=int, default=None,
+                   help="grow the mask by this many mask voxels, a safety margin. Default: 2 (1 with --spots)")
+    p.add_argument("--min-size", type=int, default=100,
+                   help="drop specks smaller than this many mask voxels. Default: %(default)s")
+    p.add_argument("--reference", help="full-resolution volume (zarr/TIFF), if --input is a downsampled copy")
+    p.add_argument("--blocksize", type=int, nargs="+", default=[256, 384, 512],
+                   help="block sizes to report the skipped blocks for. Default: 256 384 512")
+    g = p.add_argument_group("spot mask (for segment-spots)")
+    g.add_argument("--spots", type=float, nargs="+", metavar="INTENSITY",
+                   help="mark bright spots instead of tissue: voxels above this intensity (raw units), read at "
+                        "full resolution. Give several (e.g. 400 500 600 800) to compare them from one read: "
+                        "one mask each, named <out>_<threshold>.tif")
+    g.add_argument("--pool", type=int, nargs=3, default=[4, 16, 16], metavar=("Z", "Y", "X"),
+                   help="voxels per mask voxel with --spots. Default: 4 16 16")
+    g.add_argument("--min-voxels", type=int, default=8,
+                   help="a mask voxel is a spot when at least this many of its voxels are above --spots, "
+                        "so hot pixels are ignored. Default: %(default)s")
+    p.set_defaults(func=cmd_make_mask)
+    subs["make-mask"] = p
+
+    p = sub.add_parser("segment-spots", parents=[common],
+                       help="3D segmentation only in boxes around bright spots (make-mask --spots)")
+    p.add_argument("--input", help="the volume: zarr, TIFF or .lux.h5/.h5 (ZYX)")
+    p.add_argument("--h5-dataset", help="HDF5 dataset to read. Default: Data")
+    p.add_argument("--spot-mask", help="mask TIFF from make-mask --spots")
+    p.add_argument("--out", help="output labels .zarr (a _spots_state.json beside it lets a stopped run resume)")
+    add_model_args(p)
+    p.add_argument("--diameter", type=float, default=30, help="Default: %(default)s (no rescaling for cpsam)")
+    p.add_argument("--anisotropy", type=float, default=None)
+    p.add_argument("--min-size", type=int, default=15)
+    p.add_argument("--cellprob-threshold", type=float, default=0.0)
+    p.add_argument("--flow3d-smooth", type=float, nargs="+")
+    p.add_argument("--norm-range", type=float, nargs=2, metavar=("LOW", "HIGH"),
+                   help="fixed intensities for 0 and 1, the same in every box (e.g. 50 2000); default: "
+                        "cellpose's 1st-99th percentile of each box")
+    p.add_argument("--margin", type=int, default=None,
+                   help="context around the spots in XY pixels (Z: divided by the anisotropy). Default: 2 x diameter")
+    p.add_argument("--merge-distance", type=int, default=64,
+                   help="spots closer than this (XY pixels) share a box. Default: %(default)s")
+    p.add_argument("--max-box", type=int, nargs=3, default=[256, 512, 512], metavar=("Z", "Y", "X"),
+                   help="larger boxes are split into pieces of at most this size (plus margin). Default: 256 512 512")
+    p.add_argument("--keep-bright", type=float, metavar="INTENSITY",
+                   help="keep only cells whose brightest voxel reaches this intensity")
+    p.add_argument("--dry-run", action="store_true", help="only report the boxes and the work they need")
+    p.add_argument("--overwrite", action="store_true", help="start again instead of resuming")
+    p.set_defaults(func=cmd_segment_spots)
+    subs["segment-spots"] = p
+
+    p = sub.add_parser("cellfinder", parents=[common],
+                       help="cell centroids with BrainGlobe cellfinder (pip install cellfinder)")
+    p.add_argument("--signal", help="the cell channel: .lux.h5/.h5, zarr or TIFF (ZYX)")
+    p.add_argument("--background", help="optional autofluorescence channel, same shape; without it the "
+                                        "single-channel classifier is used")
+    p.add_argument("--h5-dataset", help="HDF5 dataset to read. Default: Data (full resolution)")
+    p.add_argument("--voxel-size", type=float, nargs=3, help="Z Y X in um (read from .lux.h5 metadata if omitted)")
+    p.add_argument("--out", help="output folder")
+    p.add_argument("--roi", type=int, nargs=6, metavar=("Z0", "Z1", "Y0", "Y1", "X0", "X1"),
+                   help="process only this box (pixels, end excluded), for test runs")
+    p.add_argument("--mask", help="tissue mask from make-mask: candidates outside it are dropped before classification")
+    g = p.add_argument_group("detection (sizes in um)")
+    g.add_argument("--soma-diameter", type=float, default=16, help="expected cell diameter in XY. Default: %(default)s")
+    g.add_argument("--ball-xy-size", type=float, default=6, help="Default: %(default)s")
+    g.add_argument("--ball-z-size", type=float, default=15, help="Default: %(default)s")
+    g.add_argument("--ball-overlap-fraction", type=float, default=0.6, help="Default: %(default)s")
+    g.add_argument("--log-sigma-size", type=float, default=0.2, help="Default: %(default)s")
+    g.add_argument("--threshold", type=float, default=10,
+                   help="standard deviations above the plane mean (n_sds_above_mean_thresh). Default: %(default)s")
+    g.add_argument("--tile-threshold", type=float, default=0,
+                   help="a second condition: also this many standard deviations above the mean of the "
+                        "surrounding tile, against bright regions; 0 = off. Default: %(default)s")
+    g.add_argument("--tile-size", type=float, default=10,
+                   help="tile size for --tile-threshold, in soma diameters. Default: %(default)s")
+    g.add_argument("--soma-spread-factor", type=float, default=1.4, help="Default: %(default)s")
+    g.add_argument("--max-cluster-size", type=float, default=100000, help="um^3. Default: %(default)s")
+    g.add_argument("--detection-batch-size", type=int, help="planes per GPU batch")
+    g = p.add_argument_group("classification")
+    g.add_argument("--detect-only", action="store_true", help="skip classification: write every candidate")
+    g.add_argument("--trained-model", help="a retrained cellfinder model (.keras/.h5)")
+    g.add_argument("--model-weights", help="pretrained weights already downloaded (otherwise fetched into "
+                                           "~/.brainglobe on first use)")
+    g.add_argument("--model", choices=["resnet50_tv", "resnet50_1ch", "resnet50_all"],
+                   help="pretrained weights. Default: resnet50_tv with --background, resnet50_1ch without")
+    g.add_argument("--network-voxel-size", type=float, nargs=3, default=[5, 1, 1],
+                   help="Z Y X um of the data the network was trained on. Default: 5 1 1 (the pretrained models)")
+    g.add_argument("--batch-size", type=int, default=64, help="candidates per classification batch. Default: %(default)s")
+    g.add_argument("--normalize", action="store_true", help="normalise the channels before classification")
+    p.add_argument("--device", help="cuda or cpu (default: cuda when available)")
+    p.add_argument("--n-free-cpus", type=int, default=2, help="CPU cores to leave free. Default: %(default)s")
+    p.set_defaults(func=cmd_cellfinder)
+    subs["cellfinder"] = p
 
     p = sub.add_parser("segment-distributed", parents=[common], help="blockwise segmentation of huge volumes")
     p.add_argument("--input", help="single-channel ZYX zarr")

@@ -203,11 +203,15 @@ def _read_image(e, folder, problems):
             try:
                 import npe2
 
+                matches = []
                 for data, meta, ltype in npe2.read([src], stack=False, plugin_name=plugin):
                     meta = meta or {}
                     d0 = data[0] if meta.get("multiscale") or isinstance(data, list) else data
                     if (ltype or "image") == "image" and tuple(np.shape(d0)) == want:
-                        return data
+                        matches.append((meta.get("name"), data))
+                if matches:
+                    # a folder read (e.g. Luxendo channels) can give several layers of one shape
+                    return next((d for n, d in matches if n == e["name"]), matches[0][1])
             except Exception as err:  # noqa: BLE001
                 errors.append(str(err))
         if Path(src).suffix.lower() in (".tif", ".tiff"):

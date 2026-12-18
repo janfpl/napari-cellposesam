@@ -29,6 +29,8 @@ This fork ([janfpl/napari-cellposesam](https://github.com/janfpl/napari-cellpose
   - Train a random-forest classifier, see which features separate the groups, and review the least certain cells.
   - Keep adding training data image by image, and classify whole folders.
   - Save and reopen whole napari sessions.
+- **Luxendo `.lux.h5` import:** open Luxendo light-sheet volumes (one HDF5 file per channel) lazily, as multiscale layers when the files carry resolution pyramids, scaled in µm from their metadata, and segment them at full resolution. See [Opening Luxendo `.lux.h5` volumes](#opening-luxendo-luxh5-volumes).
+- **Segment an ROI:** test settings on a rectangle and a range of planes of a large stack, without cropping it first. Only that region is read and segmented, and the results line up with the full image. See [Segmenting an ROI](#segmenting-an-roi).
 - **Scripts** in [`scripts/`](scripts) for whole datasets on the command line:
   - `cellpose_pipeline.py`: training, evaluation, tiled 2D and 3D segmentation, zarr conversion and quantification;
   - `classify_cells.py`: the same classifier as the Cell groups section.
@@ -179,6 +181,29 @@ napari -w napari-cellposesam
 
 Sample data is available under File > Open Sample > napari-cellposesam.
 
+### Opening Luxendo `.lux.h5` volumes
+
+Luxendo acquisitions store one channel per flat HDF5 file: the full-resolution volume in `Data`, optional resolution pyramid levels in `Data_W_H_D` (downsampled W× in X, H× in Y, D× in Z), and a JSON `metadata` dataset with the voxel size and channel description. The reader follows the Luxendo support in [shifter](https://github.com/janfpl/shifter).
+
+- Click **open .lux.h5 file(s)…** or **open .lux.h5 folder…** at the top of the cellpose widget, or drag the files or folder onto napari (pick *napari-cellposesam* if napari asks which reader to use), or run `napari path/to/folder --plugin napari-cellposesam`.
+- Each file becomes one image layer, named after the file and its channel description. Several channels open in additive colours.
+- Data is read lazily from disk. When the file has pyramid levels the layer is multiscale, so large volumes browse smoothly.
+- The layer is scaled in µm from `voxel_size_um` and its axes are labelled `z, y, x`. The widget picks the Z axis from the labels, and 3D segmentation takes its anisotropy (Z spacing over XY spacing) from the scale.
+- Segmentation always runs on the full-resolution `Data`, which is read into memory when you press *run segmentation*. For very large volumes, segment an ROI (below) to test settings, then use `segment-distributed` in [`scripts/`](scripts) for the whole volume.
+- In a folder, `main*` header files and Imaris / BigDataViewer sidecars (`*.ims`, `*_bdv.h5`, `*_bdv.xml`) are skipped. Any `.h5` file with a top-level `Data` dataset is accepted.
+- Saved sessions reopen each channel from its `.lux.h5` file.
+
+### Segmenting an ROI
+
+3D segmentation of a whole light-sheet stack can need hundreds of GB of memory: cellpose upsamples Z by the anisotropy and keeps several float32 copies of the volume. To try settings on part of it:
+
+1. Tick **segment only inside an ROI** at the bottom of the widget.
+2. Click **draw ROI rectangle**, then drag a rectangle over the region on the image. The rectangle is a shapes layer named `ROI`; with several rectangles, the selected ones (or else the last one drawn) set the ROI.
+3. Set **first plane** and **last plane**, or move to a plane and click **first plane = current plane** / **last plane = current plane**. Both planes are included.
+4. Click **run segmentation**.
+
+Only the ROI is read from disk, so this works on lazily loaded `.lux.h5` and zarr layers. The results (`<image>_roi_cp_masks_000` and the rest) are placed over the ROI in the full image, and a hidden `<image>_roi` layer holds the ROI's image so the Cell groups section can measure the cells.
+
 Detailed usage is described in the [documentation](https://napari-cellposesam.readthedocs.io/).
 
 ## Contributing
@@ -200,6 +225,7 @@ napari-cellposesam relies on:
 - [napari](https://napari.org)
 - [magicgui](https://napari.org/magicgui/)
 - [cellpose], which in turn uses [torch](https://pytorch.org/), [numpy](https://numpy.org/), [scipy](https://scipy.org/), [opencv](https://opencv.org/) and others
+- [h5py](https://www.h5py.org) and [dask](https://www.dask.org), to read Luxendo `.lux.h5` volumes lazily
 - [numba](https://numba.pydata.org), which the plugin installs the first time you run a Cellpose3 model
 
 [napari]: https://github.com/napari/napari
