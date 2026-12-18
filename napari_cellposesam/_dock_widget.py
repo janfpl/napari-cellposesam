@@ -97,6 +97,35 @@ def _to_layer_axes(result, z_at, channel_axis=None, n_channels=0, view=False):
     return result
 
 
+def _roi_yx(shapes_layer, image_layer, yx_axes, shape):
+    """the Y and X slices of `image_layer`'s data inside the selected shapes of `shapes_layer`
+
+    The selected shapes, or the last one drawn if none is selected; their bounding box,
+    in the image's pixels. Raises ValueError when there is no shape or the box misses the image.
+    """
+    shapes = list(shapes_layer.data)
+    if not shapes:
+        raise ValueError(f'the ROI layer "{shapes_layer.name}" has no shapes: draw a rectangle on it')
+    selected = sorted(shapes_layer.selected_data)
+    vertices = np.concatenate([shapes[i] for i in selected] if selected else [shapes[-1]])
+    nd = image_layer.ndim
+    points = []
+    for vertex in vertices:
+        # the shapes' world coordinates, right-aligned with the image's: napari lines up
+        # layers of different dimensions on their last axes
+        world = np.asarray(shapes_layer.data_to_world(vertex), dtype=float)
+        world = world[-nd:] if len(world) >= nd else np.concatenate([np.zeros(nd - len(world)), world])
+        points.append(np.asarray(image_layer.world_to_data(world), dtype=float))
+    points = np.array(points)[:, yx_axes]
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    # pixel i covers [i - 0.5, i + 0.5): the box takes the pixels whose centres are inside it
+    starts = np.clip(np.ceil(lo).astype(int), 0, [shape[a] for a in yx_axes])
+    stops = np.clip(np.floor(hi).astype(int) + 1, 0, [shape[a] for a in yx_axes])
+    if np.any(stops <= starts):
+        raise ValueError('the ROI rectangle is outside the image')
+    return [slice(int(a), int(b)) for a, b in zip(starts, stops)]
+
+
 def _busy_row():
     """a hidden row of a spinner and a label that says what the widget is busy with"""
     from qtpy.QtCore import Qt, QTimer
@@ -429,6 +458,21 @@ def widget_wrapper():
                                  tooltip='across time or Z, stitch together masks with IoU threshold of '
                                          '"stitch threshold" to create 3D segmentation'),
         clear_previous_segmentations=dict(widget_type='CheckBox', text='clear previous results', value=True),
+        roi_only=dict(widget_type='CheckBox', text='segment only inside an ROI', value=False,
+                      tooltip='segment a test region of a large stack without cropping it: a rectangle '
+                              'from the ROI layer, between the first and last plane. Only that region is '
+                              'read from the file, and the results line up with the full image'),
+        roi_layer=dict(label='ROI shapes layer', visible=False,
+                       tooltip='the selected rectangle(s) of this layer, or the last one drawn, '
+                               'bound the ROI in Y and X'),
+        draw_roi_button=dict(widget_type='PushButton', text='draw ROI rectangle', visible=False,
+                             tooltip='add an ROI shapes layer and start drawing a rectangle on it'),
+        z_start=dict(widget_type='SpinBox', label='first plane', value=0, min=0, max=2**31 - 1,
+                     visible=False, tooltip='first Z plane of the ROI (included)'),
+        set_z_start_button=dict(widget_type='PushButton', text='first plane = current plane', visible=False),
+        z_end=dict(widget_type='SpinBox', label='last plane', value=0, min=0, max=2**31 - 1,
+                   visible=False, tooltip='last Z plane of the ROI (included)'),
+        set_z_end_button=dict(widget_type='PushButton', text='last plane = current plane', visible=False),
         model_type=dict(widget_type='ComboBox', label='model type',
                         choices=[*MODEL_NAMES, *_backends.V3_MODELS, 'custom'],
                         value=MODEL_NAMES[0],
@@ -448,6 +492,21 @@ def widget_wrapper():
                                      tooltip='cellpose model will estimate diameter from image using '
                                              'specified channels'),
     )
+
+    def _roi_slices(image_layer, shape, spatial, z_axis, roi_layer, z_start, z_end):
+        """slices of the layer's data for the ROI: the rectangle in Y and X, the planes in Z"""
+        if roi_layer is None:
+            raise ValueError('no ROI shapes layer: click "draw ROI rectangle" and draw one')
+        yx_axes = [i for i in spatial if i != z_axis][-2:]
+        roi = [slice(None)] * len(shape)
+        for axis, slc in zip(yx_axes, _roi_yx(roi_layer, image_layer, yx_axes, shape)):
+            roi[axis] = slc
+        if z_axis is not None:
+            if not 0 <= z_start <= z_end < shape[z_axis]:
+                raise ValueError(f'the ROI planes must satisfy 0 <= first <= last <= {shape[z_axis] - 1}; '
+                                 f'they are {z_start} to {z_end}')
+            roi[z_axis] = slice(z_start, z_end + 1)
+        return tuple(roi)
 
     def widget(
         viewer: Viewer,
@@ -470,6 +529,13 @@ def widget_wrapper():
         channel_axis,
         stitch_threshold_3D,
         clear_previous_segmentations,
+        roi_only,
+        roi_layer: Shapes,
+        draw_roi_button,
+        z_start,
+        set_z_start_button,
+        z_end,
+        set_z_end_button,
     ) -> None:
 
         if not hasattr(widget, 'cellpose_layers'):
@@ -536,15 +602,28 @@ def widget_wrapper():
             physical_scale = image_layer.scale
             units = image_layer.units
             name = image_layer.name
+            translate = np.asarray(image_layer.translate, dtype=float)
+            if roi is not None:
+                # the results cover the ROI only: shift them onto it, and keep the ROI's image
+                # beside them, the same shape, so the Cell groups section can measure them
+                offset = np.array([s.start or 0 for s in roi[:image_layer.ndim]], dtype=float)
+                translate = translate + offset * physical_scale
+                name = name + '_roi'
+                roi_kwargs = dict(scale=physical_scale, translate=translate, units=units, visible=False,
+                                  rgb=image_layer.rgb, colormap=image_layer.colormap,
+                                  contrast_limits=image_layer.contrast_limits)
+                if name in viewer.layers:
+                    viewer.layers.remove(name)
+                viewer.add_image(run_kwargs['image'], name=name, **roi_kwargs)
             layers = [
-                viewer.add_image(flows, name=name + '_cp_flows' + widget.iseg,
-                                 visible=False, rgb=True, scale=physical_scale * flow_zoom, units=units),
-                viewer.add_image(cellprob, name=name + '_cp_cellprob' + widget.iseg,
-                                 visible=False, scale=physical_scale * flow_zoom, units=units),
+                viewer.add_image(flows, name=name + '_cp_flows' + widget.iseg, visible=False, rgb=True,
+                                 scale=physical_scale * flow_zoom, translate=translate, units=units),
+                viewer.add_image(cellprob, name=name + '_cp_cellprob' + widget.iseg, visible=False,
+                                 scale=physical_scale * flow_zoom, translate=translate, units=units),
                 viewer.add_labels(outlines, name=name + '_cp_outlines' + widget.iseg,
-                                  visible=False, scale=physical_scale, units=units),
+                                  visible=False, scale=physical_scale, translate=translate, units=units),
                 viewer.add_labels(masks, name=name + '_cp_masks' + widget.iseg,
-                                  visible=False, scale=physical_scale, units=units),
+                                  visible=False, scale=physical_scale, translate=translate, units=units),
             ]
             widget.cellpose_layers.append(layers)
 
@@ -593,6 +672,18 @@ def widget_wrapper():
         else:
             to_layer = functools.partial(_to_layer_axes, z_at=z_at, channel_axis=_channel_axis,
                                          n_channels=image.shape[_channel_axis])
+
+        roi = None
+        if roi_only:
+            try:
+                roi = _roi_slices(image_layer, image.shape, spatial, _z_axis if is_stack else None,
+                                  roi_layer, z_start, z_end)
+            except ValueError as e:
+                show_error(str(e))
+                return
+            # a view: a lazy (dask, h5py) layer reads only the ROI, in the worker
+            image = image[roi]
+            show_info('segmenting the ROI: ' + ' x '.join(str(n) for n in image.shape) + ' pixels')
 
         run_kwargs = dict(
             major=major,
@@ -776,6 +867,74 @@ def widget_wrapper():
     if widget.image_layer.value is not None:
         check_dims(widget.image_layer.value)
 
+    def _roi_z_axis():
+        """the selected layer's z axis while it is a stack with one, else None"""
+        layer = widget.image_layer.value
+        if not _is_stack(layer) or widget.z_axis.value < 0:
+            return None
+        return widget.z_axis.value
+
+    def _update_roi_controls(*_, new_layer=False):
+        on = widget.roi_only.value
+        for name in ('roi_layer', 'draw_roi_button'):
+            getattr(widget, name).visible = on
+        z = _roi_z_axis()
+        for name in ('z_start', 'set_z_start_button', 'z_end', 'set_z_end_button'):
+            getattr(widget, name).visible = on and z is not None
+        if z is None:
+            return
+        last = _layer_data(widget.image_layer.value).shape[z] - 1
+        widget.z_start.max = widget.z_end.max = last
+        if new_layer or widget.z_end.value == 0:  # the whole stack, until narrowed
+            widget.z_start.value, widget.z_end.value = 0, last
+
+    widget.roi_only.changed.connect(_update_roi_controls)
+    widget.z_axis.changed.connect(lambda *_: _update_roi_controls(new_layer=True))
+    widget.image_layer.changed.connect(lambda *_: _update_roi_controls(new_layer=True))
+
+    def _current_plane():
+        layer, z = widget.image_layer.value, _roi_z_axis()
+        if z is None:
+            return None
+        plane = layer.world_to_data(widget.viewer.value.dims.point)[z]
+        return int(np.clip(np.round(plane), 0, _layer_data(layer).shape[z] - 1))
+
+    @widget.set_z_start_button.changed.connect
+    def _set_z_start(*_):
+        plane = _current_plane()
+        if plane is not None:
+            widget.z_start.value = plane
+            widget.z_end.value = max(widget.z_end.value, plane)
+
+    @widget.set_z_end_button.changed.connect
+    def _set_z_end(*_):
+        plane = _current_plane()
+        if plane is not None:
+            widget.z_end.value = plane
+            widget.z_start.value = min(widget.z_start.value, plane)
+
+    @widget.draw_roi_button.changed.connect
+    def _draw_roi(*_):
+        viewer, layer = widget.viewer.value, widget.image_layer.value
+        kwargs = dict(ndim=2)
+        if layer is not None:
+            z = _roi_z_axis()
+            chan = None if layer.rgb or widget.channel_axis.value < 0 else widget.channel_axis.value
+            yx = [i for i in range(layer.ndim) if i not in (z, chan)][-2:]
+            if yx == [layer.ndim - 2, layer.ndim - 1]:
+                # 2D in the image's Y and X, its last axes, so the rectangle shows on every plane
+                kwargs = dict(ndim=2, scale=np.asarray(layer.scale)[yx],
+                              translate=np.asarray(layer.translate)[yx], units=[layer.units[i] for i in yx])
+            else:  # napari lines a 2D layer up with the last axes, which are not Y and X here
+                kwargs = dict(ndim=layer.ndim, scale=layer.scale, translate=layer.translate, units=layer.units)
+        roi_layer = viewer.add_shapes(name='ROI', edge_color='yellow', face_color='transparent',
+                                      edge_width=2, **kwargs)
+        roi_layer.mode = 'add_rectangle'
+        widget.roi_layer.reset_choices()
+        widget.roi_layer.value = roi_layer
+        if layer is not None:  # keep the image selected for segmentation
+            widget.image_layer.value = layer
+
     @widget.compute_masks_button.changed.connect
     def _compute_masks(e: Any):
         mask_worker = compute_masks(widget._cp, widget._major, widget._device, widget._masks_shape,
@@ -839,5 +998,7 @@ def widget_wrapper():
         diam_worker.returned.connect(_report_diameter)
         _while_busy(diam_worker, 'computing diameter...', widget.compute_diameter_button)
         diam_worker.start()
+
+    _update_roi_controls(new_layer=True)
 
     return widget

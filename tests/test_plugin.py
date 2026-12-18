@@ -624,3 +624,92 @@ def test_cellpose3_fetched_on_first_use(qtbot, viewer_widget, cellpose3, tmp_pat
     assert len(accept_prompts) == 1 and 'download cellpose 3' in accept_prompts[0]
     assert _backends.v3_missing() == []
     assert viewer.layers[-1].data.max() == 41
+
+
+@pytest.mark.parametrize('shape, scale, axes, roi_shape, z', [
+    ((8, 32, 32), (2, 0.5, 0.5), {'z_axis': 0}, (4, 9, 15), 0),
+    ((32, 8, 32), (0.5, 2, 0.5), {'z_axis': 1}, (9, 4, 15), 1),
+    ((2, 8, 32, 32), (1, 2, 0.5, 0.5), {'z_axis': 1, 'channel_axis': 0}, (2, 4, 9, 15), 1),
+    ((32, 32), (0.5, 0.5), {}, (9, 15), None),
+])
+def test_segment_roi(qtbot, viewer_widget, recording_model, shape, scale, axes, roi_shape, z):
+    """only the ROI is segmented, and its results line up with it in the full image"""
+    viewer, widget = viewer_widget
+    model = recording_model('cpsam')
+    translate = (5,) * len(shape)
+    layer = viewer.add_image(np.random.default_rng(0).random(shape), name='stack', scale=scale,
+                             translate=translate)
+    widget.image_layer.value = layer
+    for name, value in axes.items():
+        getattr(widget, name).value = value
+    widget.roi_only.value = True
+    assert not widget.roi_layer.native.isHidden()
+    assert widget.z_start.native.isHidden() == (z is None)
+    if z is not None:
+        assert (widget.z_start.value, widget.z_end.value) == (0, shape[z] - 1)
+        # the planes from the viewer's current plane
+        viewer.dims.set_point(z, translate[z] + 5 * scale[z])
+        widget.set_z_end_button.native.click()
+        viewer.dims.set_point(z, translate[z] + 2 * scale[z])
+        widget.set_z_start_button.native.click()
+        assert (widget.z_start.value, widget.z_end.value) == (2, 5)
+    widget.draw_roi_button.native.click()
+    roi_layer = viewer.layers['ROI']
+    assert widget.roi_layer.value is roi_layer and widget.image_layer.value is layer
+    # in the image's pixels: rows 4-12, columns 6-20 have their centres inside
+    corners = [(3.6, 5.7), (3.6, 20.2), (12.4, 20.2), (12.4, 5.7)]
+    if roi_layer.ndim == 2:
+        roi_layer.add_rectangles(np.array(corners))
+    else:  # Z between Y and X: the layer has the image's axes, and the rectangle a Z plane
+        roi_layer.add_rectangles(np.array([(y, 3, x) for y, x in corners]))
+
+    widget.model_type.value = 'cpsam'
+    widget()
+    qtbot.waitUntil(lambda: bool(getattr(widget, 'cellpose_layers', None)), timeout=60_000)
+    masks = viewer.layers['stack_roi_cp_masks_000']
+    assert masks.data.shape == roi_shape
+    [kwargs] = model.calls
+    offset = np.zeros(len(shape))
+    yx = [i for i in range(len(shape)) if i not in (axes.get('z_axis'), axes.get('channel_axis'))]
+    offset[yx] = (4, 6)
+    if z is not None:
+        offset[z] = 2
+    np.testing.assert_allclose(masks.translate, np.array(translate) + offset * scale)
+    np.testing.assert_array_equal(masks.scale, layer.scale)
+    # the ROI's image sits beside the results, the same shape, for the Cell groups section
+    roi_image = viewer.layers['stack_roi']
+    assert roi_image.data.shape == roi_shape
+    np.testing.assert_array_equal(roi_image.data, layer.data[tuple(slice(int(o), int(o) + n)
+                                                                    for o, n in zip(offset, roi_shape))])
+    np.testing.assert_allclose(roi_image.translate, masks.translate)
+    if z is not None:  # the stand-in's cell fills the ROI's first plane
+        assert np.take(masks.data, 0, axis=z).all()
+
+    old = masks.data
+    widget.compute_masks_button.native.click()
+    qtbot.waitUntil(lambda: masks.data is not old, timeout=60_000)
+    assert masks.data.shape == roi_shape
+
+
+def test_roi_errors(shown_errors, viewer_widget, recording_model):
+    viewer, widget = viewer_widget
+    model = recording_model('cpsam')
+    layer = viewer.add_image(np.zeros((8, 32, 32)), name='stack')
+    widget.model_type.value = 'cpsam'
+    widget.image_layer.value = layer
+    widget.roi_only.value = True
+
+    widget()  # no ROI layer
+    widget.draw_roi_button.native.click()
+    widget()  # no rectangle
+    viewer.layers['ROI'].add_rectangles(np.array([[40, 40], [50, 50]]))
+    widget()  # outside the image
+    viewer.layers['ROI'].data = [np.array([[0, 0], [0, 10], [10, 10], [10, 0]])]
+    widget.z_start.value, widget.z_end.value = 5, 3
+    widget()  # planes the wrong way round
+    assert len(shown_errors) == 4
+    assert 'draw ROI rectangle' in shown_errors[0]
+    assert 'no shapes' in shown_errors[1]
+    assert 'outside' in shown_errors[2]
+    assert 'first <= last' in shown_errors[3]
+    assert not model.calls
