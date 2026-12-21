@@ -207,6 +207,15 @@ def flow_smooth_arg(values):
 
 
 def normalize_arg(a) -> dict | bool:
+    norm_range = getattr(a, "norm_range", None)
+    if norm_range:
+        # cellpose ignores percentile and tile normalisation once lowhigh is given: refuse the mix
+        if getattr(a, "tile_norm", 0) or getattr(a, "norm_percentile", None):
+            raise SystemExit("--norm-range sets fixed intensities; leave out --norm-percentile and --tile-norm")
+        low, high = (float(v) for v in norm_range)
+        if not high > low:
+            raise SystemExit(f"--norm-range needs HIGH > LOW, got {low:g} {high:g}")
+        return {"lowhigh": [low, high]}
     norm = {}
     if getattr(a, "tile_norm", 0):
         norm["tile_norm_blocksize"] = int(a.tile_norm)
@@ -1839,6 +1848,10 @@ def add_eval_args(p):
                    help="tile normalisation block size in px (e.g. 128) for uneven brightness; 0 = off")
     p.add_argument("--norm-percentile", type=float, nargs=2, metavar=("LOW", "HIGH"),
                    help="intensity percentiles mapped to 0 and 1. Default: 1 99")
+    p.add_argument("--norm-range", type=float, nargs=2, metavar=("LOW", "HIGH"),
+                   help="fixed intensities (raw units) mapped to 0 and 1, the same for every image, e.g. the "
+                        "low/high of a whole sample (eval_blocks.py norm, or the job's normalize). Replaces the "
+                        "per-image percentiles; not with --norm-percentile or --tile-norm")
 
 
 def build_parser():
