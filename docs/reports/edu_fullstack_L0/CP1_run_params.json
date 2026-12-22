@@ -1,0 +1,66 @@
+{
+  "input": "D:\\cellpose\\edu\\Cam_right_00000.lux.h5",
+  "dataset": "Data",
+  "shape": [
+    1182,
+    2048,
+    2048
+  ],
+  "block": [
+    64,
+    512,
+    512
+  ],
+  "halo": [
+    16,
+    64,
+    64
+  ],
+  "grid": [
+    19,
+    4,
+    4
+  ],
+  "model": "cpsam_v2",
+  "engine": "cellpose",
+  "norm": {
+    "low": 110.0,
+    "high": 773.0
+  },
+  "coarse": "Data_4_4_4",
+  "otsu": 221.50071716308594,
+  "min_tissue": 0.0,
+  "generate_kwargs": {},
+  "model_load_seconds": 4.7,
+  "weights": [],
+  "env": {
+    "timestamp": "2026-12-21T20:36:22",
+    "python": "3.13.14",
+    "platform": "Windows-11-10.0.26100-SP0",
+    "micro_sam": "not installed",
+    "sam2": "not installed",
+    "torch": "2.14.1+cu126",
+    "numpy": "2.5.5",
+    "MICROSAM_CACHEDIR": "",
+    "gpu": [
+      "NVIDIA GeForce RTX 3070"
+    ],
+    "cuda": "12.6"
+  },
+  "cellpose_kwargs": {
+    "diameter": null,
+    "do_3D": true,
+    "z_axis": 0,
+    "channel_axis": null,
+    "anisotropy": 3.08,
+    "cellprob_threshold": 0.0,
+    "normalize": {
+      "lowhigh": [
+        110.0,
+        773.0
+      ]
+    },
+    "batch_size": 16
+  },
+  "stitching": "object kept by the block whose core holds its centroid; first writer wins"
+}

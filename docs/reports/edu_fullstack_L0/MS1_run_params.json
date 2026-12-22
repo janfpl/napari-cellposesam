@@ -1,0 +1,66 @@
+{
+  "input": "D:\\cellpose\\edu\\Cam_right_00000.lux.h5",
+  "dataset": "Data",
+  "shape": [
+    1182,
+    2048,
+    2048
+  ],
+  "block": [
+    64,
+    512,
+    512
+  ],
+  "halo": [
+    16,
+    64,
+    64
+  ],
+  "grid": [
+    19,
+    4,
+    4
+  ],
+  "model": "hvit_l_cells",
+  "engine": "ais",
+  "norm": {
+    "low": 110.0,
+    "high": 773.0
+  },
+  "coarse": "Data_4_4_4",
+  "otsu": 221.50071716308594,
+  "min_tissue": 0.0,
+  "generate_kwargs": {},
+  "model_load_seconds": 12.0,
+  "weights": [
+    {
+      "name": "hvit_l_cells",
+      "path": "D:\\cellpose\\musam_models\\models\\hvit_l_cells",
+      "bytes": 898084018,
+      "sha256": "f0c69bfc7b9b76f26232fc58e13ab6d40ce7043da73e3b5cbfccf4b04645288d",
+      "registry_hash": "xxh128:3ca5cba0d9622b228615d6aaa1de5d08"
+    },
+    {
+      "name": "hvit_l_cells_decoder",
+      "path": "D:\\cellpose\\musam_models\\models\\hvit_l_cells_decoder",
+      "bytes": 876678228,
+      "sha256": "441553371a84d726fdace50d06d579360a1d71d4cad80c43233ab2f55646a5f9",
+      "registry_hash": "xxh128:859083bcabcf885168cb6c0f0273d372"
+    }
+  ],
+  "env": {
+    "timestamp": "2026-12-20T22:39:09",
+    "python": "3.11.18",
+    "platform": "Windows-10-10.0.26100-SP0",
+    "micro_sam": "2.0.2",
+    "sam2": "not installed",
+    "torch": "2.13.0",
+    "numpy": "2.4.6",
+    "MICROSAM_CACHEDIR": "D:\\cellpose\\musam_models",
+    "gpu": [
+      "NVIDIA GeForce RTX 3070"
+    ],
+    "cuda": "13.4"
+  },
+  "stitching": "object kept by the block whose core holds its centroid; first writer wins"
+}
