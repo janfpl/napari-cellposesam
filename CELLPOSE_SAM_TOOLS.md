@@ -17,6 +17,8 @@ This package holds changes to the napari-cellposesam plugin (an Apple-GPU fix, a
 | `scripts/cellpose_pipeline.py` | Command-line pipeline: crops, training, evaluation, batch segmentation, quantification | `scripts/` |
 | `scripts/napari_cellpose_progress_patch.py` | Applies both plugin changes to a plugin installed from PyPI (no fork needed) | `scripts/` |
 | `scripts/classify_cells.py` | Sorts segmented cells into cell types with a random-forest classifier trained on example cells marked in napari or on groups drawn in the clusters plotter; reports which features separate the groups; clusters cells without examples | `scripts/` |
+| `scripts/eval_blocks.py`, `scripts/score_blocks.py`, `scripts/run_musam2_blocks.py` | Comparing 3D segmentation models on annotated test blocks: block placement and cutting, a 3D scorer, and a µSAM2 runner (change 8) | `scripts/` |
+| `docs/EDU_MODEL_EVALUATION_PROTOCOL.md`, `docs/INTEGRATION_PLAN.md` | The EdU protocol for comparing Cellpose-SAM and µSAM2, and the plan for joining the light-sheet tools into one workflow | `docs/` |
 | `CELLPOSE_SAM_SOP.md` | Step-by-step SOP: segmentation, fine-tuning, QC, quantification and cell-type classification | Repo root, or `docs/` |
 | `CELLPOSE_SAM_TOOLS.md` | This guide | Repo root, or `docs/` |
 
@@ -76,7 +78,7 @@ A command-line pipeline for whole datasets. Run `python cellpose_pipeline.py <co
 | `make-crops` | Cut random YX, YZ and XZ training crops from 2D or 3D images and split off a test set; Z is upsampled by `--anisotropy` |
 | `train` | Fine-tune Cellpose-SAM on GUI annotations (`_seg.npy`) or `_masks` label images, always starting from a built-in model |
 | `evaluate` | Average precision at several IoU thresholds, plus precision and recall, for models (or a second annotator's labels) on held-out data |
-| `segment` | Batch-segment a file or folder: resumable, logs every file, writes `<name>_masks.tif` and `run_params.json` |
+| `segment` | Batch-segment a file or folder: resumable, logs every file, writes `<name>_masks.tif` and `run_params.json`. `--norm-range LOW HIGH` normalizes every image with the same intensities, as the cluster does, instead of each image's percentiles (also for `evaluate`) |
 | `to-zarr` | Convert TIFF or HDF5 (including BigDataViewer-style `.h5`) to chunked zarr, in chunks so the volume never has to fit in memory |
 | `make-mask` | Tissue mask from a low-resolution copy of a volume (a `.lux.h5` pyramid level, or every Nth voxel), with a QC image and how many blocks it skips, for `segment-distributed --mask` |
 | `segment-distributed` | Blockwise segmentation of larger-than-memory 3D volumes, using cellpose's distributed module |
@@ -146,6 +148,25 @@ Counts which reference-channel nuclei (EdU+) co-label with nuclear markers (Sox9
   - `calibrate` replaces the automatic thresholds with the ones that agree best (maximum κ) with blinded manual calls from `review`, and reports a cross-validated κ. `classify` uses `OUT/calibration.json` from then on. `review --name` rounds never repeat cells, so `agreement` on a later round is an independent validation.
   - Warnings flag possible bleed-through (Spearman ρ > 0.3 with p < 0.01 between the reference and the marker in marker-negative cells) and depth drift (% positive in Z thirds differing by more than 15 points).
 - **Tests.** `tests/test_colabel.py` runs on a synthetic volume with known answers: dim and bright punctate EdU, faint EdU− nuclei, depth attenuation, a tissue edge and pyramids. It checks detection, calls, resume, calibration and an independent validation round.
+
+### 8. Comparing 3D models on test blocks (new `eval_blocks.py`, `score_blocks.py`, `run_musam2_blocks.py`)
+
+Tools for the [EdU protocol](docs/EDU_MODEL_EVALUATION_PROTOCOL.md): annotate 3D test blocks once, then score Cellpose-SAM and µSAM2 configurations against them, at full resolution and at pyramid level 2. Run any script with `-h` for every option.
+
+- **`eval_blocks.py`.**
+  - `place` draws block positions from `make-mask`'s tissue and spot masks: a seeded random draw per density stratum (thirds of the spot fraction), tuning blocks, and blocks added by hand. Padded blocks never overlap. It writes `blocks.csv` and a QC image.
+  - `cut` writes each block plus a margin at each pyramid level, as an ImageJ TIFF with a JSON sidecar, and the bare block for annotation. It checks that each stored level lines up with full resolution. Level names are read as Luxendo writes them, `Data_W_H_D` with the x factor first.
+  - `norm` computes the sample's fixed low/high as CellposeAgent's `plan.py --norm auto` does.
+  - `cut-labels` cuts the blocks out of whole-volume labels (`segment-spots`, the cluster).
+- **`run_musam2_blocks.py`.** µSAM2 (micro_sam 2) automatic segmentation, AIS or APG, of a folder of blocks with fixed normalization bounds, which micro_sam's command line cannot pass. It writes `<block>_masks.tif`, `run_params.json` with the weights' SHA-256, and `segment_log.csv` with seconds and peak GPU memory. Run it in its own µSAM2 environment; micro_sam is imported only when a run starts.
+- **`score_blocks.py`.** Crops padded or level-2 predictions back to the block on the full-resolution grid. It matches objects with Cellpose's rule, reimplemented so torch isn't needed. It reports:
+  - F1, precision, recall and AP at several IoU thresholds, and mSA;
+  - count error, splits, merges and false positives per mm³;
+  - volume and z-extent ratios, recall by contrast, and centroid F1;
+  - GPU cost from the run logs.
+
+  Intervals come from resampling blocks within strata, and configurations are compared pairwise. It also checks the census points against the masks, and writes the errors as napari points.
+- **Tests.** `tests/test_eval_blocks.py`, `test_score_blocks.py`, `test_run_musam2_blocks.py` and `test_pipeline_norm_range.py` use synthetic `.lux.h5` volumes and a block with known errors: a miss, a split, a merge, a shifted nucleus and a false positive.
 
 ## Put the changes into your fork
 
@@ -305,8 +326,14 @@ The full procedure is in [`CELLPOSE_SAM_SOP.md`](CELLPOSE_SAM_SOP.md). It covers
 - **Patch script:** tested on upstream `12743aa`, a fresh 0.3.2, and a 0.3.2 that already had both changes (it reports that and changes nothing).
 - **Pipeline script:** every command was run on synthetic 2D and 3D data with cellpose 4.2.1.1. Quantification matches scikit-image `regionprops`. Training was tested through cellpose's real training loop with a small stand-in network; the full Cellpose-SAM network needs more memory than the test machine had.
 - **Cell groups section and scrollable dock:** the dock was built and docked the way napari does it (napari's viewer proxy and its `combine_widgets` docking helper, in a dock of a 900 × 650 window) at 420 × 700 px with napari's dark theme: collapsed at start, scrolls when expanded, no button below its natural height, attribute forwarding to the cellpose widget works, autosave tracked changes through the proxy. Point examples: points that add, change and exclude cells, a point on background and two conflicting points on one cell gave exactly the expected training set; point colours matched the classes layer; **Next uncertain cell** centred the view on unlabelled cells in order of increasing certainty without repeats; points and their groups survived a session round-trip and gave the same training set. Training across images: a second image's examples were added to the first's, retraining the second image replaced rather than duplicated its cells, the classifier reopened in a fresh session with its group names and pixel size, per-image (leave-one-image-out) accuracy was reported, unticking the option trained on one image only, a classifier from before this version fell back to one image with a message, and adding a single-channel image to an RGB classifier stopped with a clear error. Group legend: rows, training and predicted counts (summing to all cells), swatch colours equal to the classes layer and the points, renaming through the table, colours unchanged by a rename until retraining, row selection setting the point group, and **Add group** were checked. Every button was run headless (napari 0.10.0, napari-clusters-plotter 0.11.0, PyQt6) on synthetic RGB images with the plotter open, including assigning groups while the regions layer was selected; the plotter recoloured by group afterwards, the trained classifier matched the folder command on a second image, and the manifest passes `npe2 validate`. Sessions: saved, autosaved (only changed layers rewritten), reopened in a fresh viewer with identical layer data, scales, tables (including categorical group columns), panel settings, classifier and plotter axes; dropping the folder onto napari, a missing original image and a leftover partial file were also tested. Not yet run on PyQt5 or on a real display.
+- **Evaluation tools (change 8):** 24 tests pass.
+  - The scorer's counts equal `cellpose.metrics` 4.2.1.1 on the known-errors block, and its matching equals a maximum bipartite matching.
+  - On a synthetic stack, `norm` gave the same tissue mask, coarse level and low/high as CellposeAgent's `plan.py` run on the same file.
+  - On a 64 × 512 × 512 block with 129 nuclei, preparing the ground truth took 0.6 s and scoring one configuration 0.7 s.
+  - `run_musam2_blocks.py` was tested with a stand-in model. Its bounds match micro_sam 2.0.2's format.
 - **On real hardware:** Cellpose-SAM segmentation with the plugin and the pipeline script ran on an Apple-silicon MacBook Air in an arm64 Miniforge environment.
 - **Not tested yet:**
   - The progress bar on an Apple GPU.
   - Anything on an NVIDIA GPU or on Windows. All file handling uses portable path code, and the memory check is skipped where the OS doesn't report RAM.
   - The upstream test suite, which needs the real model weights and a display.
+  - `run_musam2_blocks.py` with real µSAM2 inference, which needs a GPU.

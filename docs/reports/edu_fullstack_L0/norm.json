@@ -1,0 +1,19 @@
+{
+  "Cam_right_00000": {
+    "low": 110.0,
+    "high": 773.0,
+    "coarse_level": "Data_4_4_4",
+    "coarse_shape": [
+      295,
+      512,
+      512
+    ],
+    "otsu_threshold": 221.50071716308594,
+    "tissue_fraction": 0.0779047691215903,
+    "segmented_level": 2,
+    "rule": "plan.py --norm auto: 1st percentile of the coarse level; 99.25th percentile inside its tissue",
+    "method": "auto",
+    "source": "D:\\cellpose\\edu\\Cam_right_00000.lux.h5",
+    "created": "2026-12-20T22:18:01"
+  }
+}

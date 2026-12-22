@@ -34,7 +34,8 @@ This fork ([janfpl/napari-cellposesam](https://github.com/janfpl/napari-cellpose
 - **Co-labelling at scale (`colabel-cells`):** counts which EdU+ (or any reference-channel) nuclei co-label with nuclear markers such as Sox9 and Olig2 across terabyte light-sheet volumes, without segmentation masks. See [Co-labelling of nuclear markers](#co-labelling-of-nuclear-markers-colabel-cells).
 - **Scripts** in [`scripts/`](scripts) for whole datasets on the command line:
   - `cellpose_pipeline.py`: training, evaluation, tiled 2D and 3D segmentation, zarr conversion and quantification;
-  - `classify_cells.py`: the same classifier as the Cell groups section.
+  - `classify_cells.py`: the same classifier as the Cell groups section;
+  - `eval_blocks.py`, `score_blocks.py` and `run_musam2_blocks.py`: compare 3D models (Cellpose-SAM, µSAM2) on annotated test blocks, following the [EdU protocol](docs/EDU_MODEL_EVALUATION_PROTOCOL.md).
 
 Install this fork:
 
@@ -42,7 +43,7 @@ Install this fork:
 pip install "napari[all]" "git+https://github.com/janfpl/napari-cellposesam.git"
 ```
 
-[CELLPOSE_SAM_SOP.md](CELLPOSE_SAM_SOP.md) is a step-by-step protocol, from annotation and training to segmentation, classification and quantification. [CELLPOSE_SAM_TOOLS.md](CELLPOSE_SAM_TOOLS.md) lists every change and gives installation steps for macOS and Windows 11.
+[CELLPOSE_SAM_SOP.md](CELLPOSE_SAM_SOP.md) is a step-by-step protocol, from annotation and training to segmentation, classification and quantification. [CELLPOSE_SAM_TOOLS.md](CELLPOSE_SAM_TOOLS.md) lists every change and gives installation steps for macOS and Windows 11. [docs/INTEGRATION_PLAN.md](docs/INTEGRATION_PLAN.md) is the plan for joining the light-sheet tools into one workflow.
 
 The cellpose code was written by Carsen Stringer and Marius Pachitariu. To learn about Cellpose, read the [**paper**](https://t.co/kBMXmPp3Yn?amp=1) or watch this [**talk**](https://t.co/JChCsTD0SK?amp=1).
 
