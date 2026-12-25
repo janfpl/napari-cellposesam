@@ -142,6 +142,33 @@ def test_tissue_mask_and_resume(result, caplog):
     pd.testing.assert_frame_equal(before, pd.read_csv(out / "candidates.csv"))
 
 
+def test_changed_settings_never_reuse_blocks(result, tmp_path):
+    """old detections are never passed off as detections made with new settings"""
+    _, _, argv = result
+    out = tmp_path / "out"
+    detect = ["detect", *argv[1:]]
+    detect[detect.index("--out") + 1] = str(out)
+    assert colabel.main(detect) == 0
+    before = pd.read_csv(out / "candidates.csv")
+    params = (out / "params.json").read_text()
+
+    changed = list(detect)
+    changed[changed.index("--nucleus-diameter-um") + 1] = "6"
+    changed[changed.index("--block") + 1:changed.index("--block") + 4] = ["40", "96", "96"]
+    with pytest.raises(SystemExit, match="nucleus_diameter_um: 8.0 -> 6.0"):
+        colabel.main(changed)
+    assert (out / "params.json").read_text() == params  # still describes the blocks there
+    pd.testing.assert_frame_equal(before, pd.read_csv(out / "candidates.csv"))
+
+    # --restart leaves nothing of the old run: same result as a new folder
+    assert colabel.main([*changed, "--restart"]) == 0
+    fresh = list(changed)
+    fresh[fresh.index("--out") + 1] = str(tmp_path / "fresh")
+    assert colabel.main(fresh) == 0
+    pd.testing.assert_frame_equal(pd.read_csv(tmp_path / "fresh" / "candidates.csv"),
+                                  pd.read_csv(out / "candidates.csv"))
+
+
 def test_reclassify_with_manual_threshold(result):
     out, _, _ = result
     assert colabel.main(["classify", "--out", str(out), "--threshold", "Sox9=1000"]) == 0

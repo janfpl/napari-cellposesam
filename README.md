@@ -222,7 +222,7 @@ colabel-cells agreement --out results/animal1 --name validation          # kappa
 colabel-cells combine results/*/ --out results/all.csv                   # one row per animal
 ```
 
-- **Detection.** The volume is processed in blocks, in parallel and resumable, reading `.lux.h5` files directly at any pyramid level (`--level`). Blocks outside the tissue are skipped, using the coarsest pyramid level to find them. Nucleus centres are found with a blob filter tuned to `--nucleus-diameter-um`. A Hessian test (`--min-blobness`) rejects edges such as the tissue surface.
+- **Detection.** The volume is processed in blocks, in parallel and resumable, reading `.lux.h5` files directly at any pyramid level (`--level`). A rerun with other detection settings stops instead of mixing old and new detections: use a new `--out`, or `--restart`. Blocks outside the tissue are skipped, using the coarsest pyramid level to find them. Nucleus centres are found with a blob filter tuned to `--nucleus-diameter-um`. A Hessian test (`--min-blobness`) rejects edges such as the tissue surface.
 - **Measurement.** Each channel is measured in a sphere at 0.6 × the nuclear radius. Its local background is the 25th percentile of a shell at 1.5–2.5 × the radius, so neighbouring nuclei don't count. The contrast (sphere over background) cancels depth attenuation.
 - **Thresholds without controls.**
   - Random tissue positions give an empirical null for each channel. A nucleus is provisionally positive when its contrast is k standard deviations above that background (k = 4 by default), with the background estimated from its lower side so dense markers don't inflate it, *and* at least `--min-fold` (default 1.5×) above it.
