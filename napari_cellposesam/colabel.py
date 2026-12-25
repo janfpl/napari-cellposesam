@@ -337,6 +337,28 @@ def tissue_mask(ref_path, level_factors, thr_scale):
     return mask, rel, float(np.expm1(t))
 
 
+def check_blocks(out, run_params, restart):
+    """Finished blocks are reused only when they were made with the same settings: stop when
+    they differ, or delete them with `restart`."""
+    old = [f for f in (Path(out) / "blocks").glob("b_*") if f.suffix in (".csv", ".tmp")]
+    if restart:
+        for f in old:
+            f.unlink()
+        return
+    if not old:
+        return
+    path = Path(out) / "params.json"
+    before = json.loads(path.read_text()) if path.exists() else {}
+    now = json.loads(json.dumps(run_params))  # tuples become lists, as in the file
+    # "level" is how the dataset was asked for (1 or Data_2_2_1); "dataset" is what was read
+    changed = [k for k in now if k != "level" and before.get(k) != now[k]]
+    if changed:
+        diff = "\n".join(f"  {k}: {before.get(k)} -> {now[k]}" for k in changed)
+        raise SystemExit(f"{out} holds detections made with other settings:\n{diff}\n"
+                         "use a new --out folder, or --restart to delete them and detect again "
+                         "(review sheets and calibration in this folder would no longer match)")
+
+
 def cmd_detect(a):
     if not a.ref or not a.marker or not a.out:
         raise SystemExit("run/detect need --ref NAME=FILE, --marker NAME=FILE (one or more) and --out")
@@ -381,6 +403,13 @@ def cmd_detect(a):
             log.info("tissue: %.1f%% of the coarse volume (threshold %.1f)", 100 * mask.mean(), tissue_value)
 
     block = np.asarray(a.block, int)
+    run_params = dict(channels=names, reference=ref_name, files={n: str(Path(p).resolve()) for n, p in paths.items()},
+                      level=str(a.level), dataset=ds_name, level_factors=factors, shape=list(shape),
+                      voxel_um_full_res=voxel0, voxel_um=voxel, nucleus_diameter_um=a.nucleus_diameter_um,
+                      sphere_frac=a.sphere_frac, shell=a.shell, min_snr=a.min_snr, min_blobness=a.min_blobness, block=block.tolist(),
+                      offsets_vox=offsets, tissue_value=tissue_value, null_per_block=a.null_per_block)
+    check_blocks(out, run_params, a.restart)
+
     starts = [range(0, s, b) for s, b in zip(shape, block)]
     tasks, skipped = [], 0
     params = dict(geom={k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in geom.items()},
@@ -396,18 +425,13 @@ def cmd_detect(a):
                 skipped += 1
                 continue
         bid = "b_" + "_".join(str(int(v)) for v in st)
-        if (out / "blocks" / f"{bid}.cells.csv").exists() and not a.restart:
+        if (out / "blocks" / f"{bid}.cells.csv").exists():
             continue
         tasks.append(dict(id=bid, start=st.tolist(), stop=sp.tolist(), params=params, block_dir=str(out / "blocks")))
     total = int(np.prod([len(s) for s in starts]))
     log.info("%d blocks: %d outside the tissue, %d to do (%d done before)", total, skipped, len(tasks),
              total - skipped - len(tasks))
 
-    run_params = dict(channels=names, reference=ref_name, files={n: str(Path(p).resolve()) for n, p in paths.items()},
-                      level=str(a.level), dataset=ds_name, level_factors=factors, shape=list(shape),
-                      voxel_um_full_res=voxel0, voxel_um=voxel, nucleus_diameter_um=a.nucleus_diameter_um,
-                      sphere_frac=a.sphere_frac, shell=a.shell, min_snr=a.min_snr, min_blobness=a.min_blobness, block=block.tolist(),
-                      offsets_vox=offsets, tissue_value=tissue_value, null_per_block=a.null_per_block)
     (out / "params.json").write_text(json.dumps(run_params, indent=2))
 
     t0, done = time.time(), 0
@@ -1025,7 +1049,9 @@ def build_parser():
         p.add_argument("--no-tissue-mask", action="store_true", help="process every block")
         p.add_argument("--tissue-threshold-scale", type=float, default=1.0,
                        help="multiply the automatic tissue threshold (lower to keep dim tissue)")
-        p.add_argument("--restart", action="store_true", help="redo blocks finished by an earlier run")
+        p.add_argument("--restart", action="store_true",
+                       help="delete the blocks of an earlier run and redo them (needed to change detection "
+                            "settings in the same --out)")
 
     p = sub.add_parser("run", parents=[common], help="detect + classify")
     detect_args(p)
